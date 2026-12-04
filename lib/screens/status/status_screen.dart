@@ -1,14 +1,22 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:flutter/material.dart';
-import 'package:provider/provider.dart';
-import 'package:image_picker/image_picker.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:video_player/video_player.dart';
 
-import '../../providers/auth_provider.dart' show LumaAuthProvider;
-import '../../services/status_service.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:photo_manager/photo_manager.dart';
+import 'package:provider/provider.dart';
+
 import '../../services/app_localizations.dart';
+import '../../services/status_service.dart';
+import 'status_editor.dart';
+import 'status_shared.dart';
+import 'status_viewer.dart';
+
+// ════════════════════════════════════════════════════════════════════════════
+// STATUS SCREEN
+// ════════════════════════════════════════════════════════════════════════════
 
 class StatusScreen extends StatefulWidget {
   const StatusScreen({super.key});
@@ -18,675 +26,228 @@ class StatusScreen extends StatefulWidget {
 }
 
 class _StatusScreenState extends State<StatusScreen> {
-  List<Map<String, dynamic>> _statuses = [];
-  bool _isLoading = true;
-  int _myStatusRefreshKey = 0;
+  StatusGroup? _mine;
+  List<StatusGroup> _recent = [];
+  List<StatusGroup> _viewed = [];
+  final Set<String> _seenIds = {};
+  bool _loading = true;
+  bool _busy = false;
+  bool _searching = false;
+  bool _readReceipts = true;
+  String _query = '';
+  final _searchCtrl = TextEditingController();
+  Audience _defaultAudience = const Audience(AudienceMode.contacts);
+
+  List<StatusGroup> get _allGroups => [..._recent, ..._viewed];
+
+  List<StatusGroup> get _shownAll {
+    if (_query.isEmpty) return _allGroups;
+    final q = _query.toLowerCase();
+    return _allGroups.where((g) {
+      if (g.username.toLowerCase().contains(q)) return true;
+      return g.items
+          .any((s) => (s['caption'] ?? '').toString().toLowerCase().contains(q));
+    }).toList();
+  }
 
   @override
   void initState() {
     super.initState();
-    _loadStatuses();
     unawaited(StatusService.deleteExpiredStatuses());
-  }
-
-  String? get _myUid {
-    final auth = Provider.of<LumaAuthProvider>(context, listen: false);
-    return auth.user?.uid ?? auth.mockUserId;
-  }
-
-  Future<void> _loadStatuses() async {
-    setState(() => _isLoading = true);
-    final userId = _myUid;
-
-    if (userId != null) {
-      final statuses = await StatusService.getContactStatuses(userId);
-      if (!mounted) return;
-      setState(() {
-        _statuses = statuses;
-        _isLoading = false;
-      });
-    } else {
-      setState(() => _isLoading = false);
-    }
-  }
-
-  Future<void> _pickImage() async {
-    final picker = ImagePicker();
-    final picked =
-        await picker.pickImage(source: ImageSource.gallery, maxWidth: 1080);
-    if (picked == null) return;
-
-    final userId = _myUid;
-    if (userId == null) return;
-
-    setState(() => _isLoading = true);
-
-    final url = await StatusService.uploadStatusMedia(
-        File(picked.path), userId, 'image');
-    if (url != null) {
-      await StatusService.createMediaStatus(userId, url, 'image');
-      await _refreshAll();
-    }
-
-    if (!mounted) return;
-    setState(() => _isLoading = false);
-  }
-
-  Future<void> _pickVideo() async {
-    final picker = ImagePicker();
-    final picked = await picker.pickVideo(source: ImageSource.gallery);
-    if (picked == null) return;
-
-    final userId = _myUid;
-    if (userId == null) return;
-
-    setState(() => _isLoading = true);
-
-    final url = await StatusService.uploadStatusMedia(
-        File(picked.path), userId, 'video');
-    if (url != null) {
-      await StatusService.createMediaStatus(userId, url, 'video');
-      await _refreshAll();
-    }
-
-    if (!mounted) return;
-    setState(() => _isLoading = false);
-  }
-
-  Future<void> _addTextStatus() async {
-    final theme = Theme.of(context);
-    final controller = TextEditingController();
-
-    await showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(AppLocalizations.get('text_status') ?? 'Text Status'),
-        content: TextField(
-          controller: controller,
-          maxLength: 140,
-          maxLines: 4,
-          decoration: const InputDecoration(
-            hintText: "What's on your mind?",
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              if (controller.text.trim().isEmpty) return;
-              final userId = _myUid;
-              if (userId == null) return;
-
-              Navigator.pop(context);
-              setState(() => _isLoading = true);
-
-              await StatusService.createTextStatus(
-                  userId, controller.text.trim());
-              await _refreshAll();
-
-              if (!mounted) return;
-              setState(() => _isLoading = false);
-            },
-            style: ElevatedButton.styleFrom(
-              backgroundColor: theme.colorScheme.primary,
-            ),
-            child: const Text('Post'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _refreshAll() async {
-    await _loadStatuses();
-    if (mounted) setState(() => _myStatusRefreshKey++);
-  }
-
-  void _viewStatus(Map<String, dynamic> status) async {
-    final userId = _myUid;
-
-    if (userId != null && status['user_id'] != userId) {
-      await StatusService.markAsViewed(status['id'], userId);
-    }
-
-    if (!mounted) return;
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => StatusViewerScreen(status: status),
-      ),
-    ).then((_) => _refreshAll());
-  }
-
-  void _onMyStatusTap(List<Map<String, dynamic>> myStatuses) async {
-    if (myStatuses.isEmpty) {
-      _showAddStatusOptions(context);
-      return;
-    }
-
-    final latestStatus = myStatuses.first;
-    final userId = _myUid;
-
-    if (userId != null) {
-      final userDoc = await FirebaseFirestore.instance
-          .collection('users')
-          .doc(userId)
-          .get();
-      final userData = userDoc.data();
-
-      final statusWithUser = {
-        ...latestStatus,
-        'is_mine': true,
-        'users': {
-          'username': userData?['username'] ?? 'You',
-          'avatar_url': userData?['avatar_url'],
-        },
-      };
-
-      if (mounted) _viewStatus(statusWithUser);
-    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _loadPrefs();
+      _loadAll();
+    });
   }
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final userId = _myUid;
-
-    return Scaffold(
-      backgroundColor: theme.scaffoldBackgroundColor,
-      body: SafeArea(
-        bottom: false,
-        child: Column(
-          children: [
-            // App bar
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 8, 4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'Status',
-                      style: theme.textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.search),
-                    onPressed: () =>
-                        Navigator.pushNamed(context, '/global_search'),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.more_vert),
-                    onPressed: () => _showStatusMenu(context),
-                  ),
-                ],
-              ),
-            ),
-
-            // My status row
-            FutureBuilder<List<Map<String, dynamic>>>(
-              key: ValueKey(_myStatusRefreshKey),
-              future: userId != null
-                  ? StatusService.getMyStatuses(userId)
-                  : Future.value([]),
-              builder: (context, snapshot) {
-                final myStatuses = snapshot.data ?? [];
-                final hasStatus = myStatuses.isNotEmpty;
-                final latestStatus = hasStatus ? myStatuses.first : null;
-
-                return Padding(
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 16, vertical: 8),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(12),
-                    onTap: () => _onMyStatusTap(myStatuses),
-                    onLongPress: () => _showAddStatusOptions(context),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      child: Row(
-                        children: [
-                          Stack(
-                            children: [
-                              Container(
-                                width: 56,
-                                height: 56,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: theme.colorScheme.primary
-                                      .withOpacity(0.15),
-                                  image: (hasStatus &&
-                                          latestStatus?['media_url'] != null)
-                                      ? DecorationImage(
-                                          image: NetworkImage(
-                                              latestStatus!['media_url']),
-                                          fit: BoxFit.cover,
-                                        )
-                                      : null,
-                                ),
-                                child: !hasStatus ||
-                                        latestStatus?['media_url'] == null
-                                    ? Icon(Icons.person,
-                                        color: theme.colorScheme.primary,
-                                        size: 26)
-                                    : null,
-                              ),
-                              Positioned(
-                                bottom: 0,
-                                right: 0,
-                                child: GestureDetector(
-                                  onTap: () =>
-                                      _showAddStatusOptions(context),
-                                  child: Container(
-                                    padding: const EdgeInsets.all(2),
-                                    decoration: BoxDecoration(
-                                      color: theme.colorScheme.primary,
-                                      shape: BoxShape.circle,
-                                      border: Border.all(
-                                        color: theme.scaffoldBackgroundColor,
-                                        width: 2,
-                                      ),
-                                    ),
-                                    child: const Icon(Icons.add,
-                                        size: 14, color: Colors.white),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'My Status',
-                                  style: theme.textTheme.titleMedium?.copyWith(
-                                    fontWeight: FontWeight.w600,
-                                    fontSize: 15,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Row(
-                                  children: [
-                                    Text(
-                                      hasStatus
-                                          ? '${_getTimeAgo((latestStatus!['created_at'] as Timestamp).toDate())} • '
-                                          : 'Tap + to add status',
-                                      style: theme.textTheme.bodySmall
-                                          ?.copyWith(
-                                        color: theme.colorScheme.onSurface
-                                            .withOpacity(0.5),
-                                      ),
-                                    ),
-                                    if (hasStatus) ...[
-                                      Icon(Icons.remove_red_eye,
-                                          size: 12,
-                                          color: theme.colorScheme.onSurface
-                                              .withOpacity(0.4)),
-                                      const SizedBox(width: 4),
-                                      Text(
-                                        '${latestStatus!['view_count'] ?? 0}',
-                                        style: theme.textTheme.bodySmall
-                                            ?.copyWith(
-                                          color: theme.colorScheme.onSurface
-                                              .withOpacity(0.4),
-                                          fontSize: 12,
-                                        ),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
-
-            Divider(height: 0.5, color: theme.dividerColor),
-
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  _statuses.isEmpty ? 'NO UPDATES YET' : 'RECENT UPDATES',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: theme.colorScheme.onSurface.withOpacity(0.5),
-                    letterSpacing: 0.6,
-                  ),
-                ),
-              ),
-            ),
-
-            Expanded(
-              child: _isLoading
-                  ? Center(
-                      child: CircularProgressIndicator(
-                          color: theme.colorScheme.primary),
-                    )
-                  : _statuses.isEmpty
-                      ? _emptyState(theme)
-                      : RefreshIndicator(
-                          onRefresh: _refreshAll,
-                          color: theme.colorScheme.primary,
-                          child: ListView.builder(
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
-                            itemCount: _statuses.length,
-                            itemBuilder: (context, index) =>
-                                _buildStatusItem(theme, _statuses[index]),
-                          ),
-                        ),
-            ),
-          ],
-        ),
-      ),
-      floatingActionButton: FloatingActionButton(
-        backgroundColor: theme.colorScheme.primary,
-        foregroundColor: Colors.white,
-        elevation: 2,
-        onPressed: () => _showAddStatusOptions(context),
-        child: const Icon(Icons.camera_alt_outlined),
-      ),
-    );
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
   }
 
-  Widget _emptyState(ThemeData theme) {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(32),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              Icons.donut_large_outlined,
-              size: 72,
-              color: theme.colorScheme.onSurface.withOpacity(0.15),
-            ),
-            const SizedBox(height: 16),
-            Text(
-              'No status updates',
-              style: theme.textTheme.titleMedium
-                  ?.copyWith(fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Save contacts to see their status',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurface.withOpacity(0.5),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
+  // ── Data ──────────────────────────────────────────────────────────────────
+
+  Future<void> _loadPrefs() async {
+    final uid = currentUid(context);
+    if (uid == null) return;
+    final doc =
+        await FirebaseFirestore.instance.collection('users').doc(uid).get();
+    if (!mounted) return;
+    final d = doc.data() ?? {};
+    setState(() {
+      _defaultAudience = Audience(
+        AudienceModeX.fromKey(d['status_audience'] as String?),
+        List<String>.from(d['status_audience_ids'] ?? const []),
+      );
+      _readReceipts = d['status_read_receipts'] as bool? ?? true;
+    });
   }
 
-  Widget _buildStatusItem(ThemeData theme, Map<String, dynamic> status) {
-    final username = status['users']?['username'] ?? 'Unknown';
-    final avatar = status['users']?['avatar_url'];
-    final mediaUrl = status['media_url'];
-    final caption = status['caption'] ?? '';
-    final type = status['type'] ?? 'image';
-    final createdAt = (status['created_at'] as Timestamp).toDate();
-    final timeAgo = _getTimeAgo(createdAt);
-    final isMine = status['is_mine'] == true;
-    final viewCount = status['view_count'] ?? 0;
-    final likes = status['likes'] ?? [];
-    final gradientIndex = status['gradient_index'] ?? 0;
+  Future<void> _loadAll() async {
+    final uid = currentUid(context);
+    if (uid == null) {
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
+    try {
+      final mineRaw = List<Map<String, dynamic>>.from(
+              await StatusService.getMyStatuses(uid))
+          .where((s) => !isExpired(s))
+          .toList();
+      final othersRaw = List<Map<String, dynamic>>.from(
+              await StatusService.getContactStatuses(uid))
+          .where((s) =>
+              !isExpired(s) && s['user_id'] != uid && visibleTo(s, uid))
+          .toList();
+      final profile = (await FirebaseFirestore.instance
+                  .collection('users')
+                  .doc(uid)
+                  .get())
+              .data() ??
+          {};
 
-    return InkWell(
-      borderRadius: BorderRadius.circular(12),
-      onTap: () => _viewStatus(status),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-        child: Row(
-          children: [
-            Container(
-              width: 56,
-              height: 56,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: theme.colorScheme.primary.withOpacity(0.15),
-                image: avatar != null
-                    ? DecorationImage(
-                        image: NetworkImage(avatar), fit: BoxFit.cover)
-                    : null,
-              ),
-              child: avatar == null
-                  ? Icon(Icons.person,
-                      color: theme.colorScheme.primary, size: 26)
-                  : null,
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    isMine ? 'You' : username,
-                    style: theme.textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w500,
-                      fontSize: 15,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Row(
-                    children: [
-                      Text(
-                        timeAgo,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color:
-                              theme.colorScheme.onSurface.withOpacity(0.5),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Icon(Icons.remove_red_eye,
-                          size: 13,
-                          color: theme.colorScheme.onSurface.withOpacity(0.4)),
-                      const SizedBox(width: 3),
-                      Text(
-                        '$viewCount',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color:
-                              theme.colorScheme.onSurface.withOpacity(0.4),
-                          fontSize: 12,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Icon(Icons.favorite,
-                          size: 13,
-                          color: theme.colorScheme.onSurface.withOpacity(0.4)),
-                      const SizedBox(width: 3),
-                      Text(
-                        '${likes.length}',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color:
-                              theme.colorScheme.onSurface.withOpacity(0.4),
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 8),
-            type == 'text'
-                ? Container(
-                    width: 50,
-                    height: 50,
-                    padding: const EdgeInsets.all(6),
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: _gradientFor(gradientIndex),
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      ),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Center(
-                      child: Text(
-                        caption.length > 20
-                            ? '${caption.substring(0, 20)}...'
-                            : caption,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 10,
-                          fontWeight: FontWeight.w500,
-                        ),
-                        textAlign: TextAlign.center,
-                        maxLines: 3,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  )
-                : ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: Image.network(
-                      mediaUrl ?? '',
-                      width: 50,
-                      height: 50,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => Container(
-                        width: 50,
-                        height: 50,
-                        color: theme.colorScheme.onSurface.withOpacity(0.08),
-                        child: Icon(Icons.image_outlined,
-                            color: theme.colorScheme.onSurface
-                                .withOpacity(0.3)),
-                      ),
-                    ),
-                  ),
-          ],
-        ),
-      ),
-    );
+      final mineGroups = buildGroups(mineRaw,
+          isMine: true, avatar: profile['avatar_url'] as String?);
+      final others = buildGroups(othersRaw, isMine: false);
+
+      final recent = <StatusGroup>[];
+      final viewed = <StatusGroup>[];
+      for (final g in others) {
+        (_isSeen(g, uid) ? viewed : recent).add(g);
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _mine = mineGroups.isEmpty ? null : mineGroups.first;
+        _recent = recent;
+        _viewed = viewed;
+        _loading = false;
+      });
+    } catch (e) {
+      debugPrint('[STATUS] load failed: $e');
+      if (mounted) setState(() => _loading = false);
+      _snack('Could not load statuses: $e');
+    }
   }
 
-  // ─── Gradient helper — matches CreateStatusScreen ───
-  List<Color> _gradientFor(int i) {
-    const gradients = [
-      [Color(0xFF3390EC), Color(0xFF2B7CD3)],
-      [Color(0xFFE0954A), Color(0xFFC97A2F)],
-      [Color(0xFF8B7BB8), Color(0xFF6E5FA0)],
-      [Color(0xFF4FAE4F), Color(0xFF3D8B3D)],
-      [Color(0xFFE53935), Color(0xFFC62828)],
-    ];
-    return gradients[i.clamp(0, gradients.length - 1)];
+  bool _isSeen(StatusGroup g, String uid) => g.items.every((s) =>
+      _seenIds.contains(s['id']) ||
+      ((s['viewed_by'] as List?)?.contains(uid) ?? false));
+
+  Future<void> _publish(Draft d) async {
+    final uid = currentUid(context);
+    if (uid == null || FirebaseAuth.instance.currentUser == null) {
+      _snack('Sign in with your account to post statuses');
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      String? url;
+      String? publicId;
+      if (d.file != null) {
+        final up = await StatusService.uploadStatusMedia(d.file!, uid, d.type);
+        url = up['url'];
+        publicId = up['public_id'];
+      }
+      String? musicUrl;
+      String? musicId;
+      if (d.music != null) {
+        final up =
+            await StatusService.uploadStatusMedia(d.music!, uid, 'audio');
+        musicUrl = up['url'];
+        musicId = up['public_id'];
+      }
+      await StatusService.createStatus(
+        userId: uid,
+        type: d.type,
+        mediaUrl: url,
+        cloudinaryPublicId: publicId,
+        caption: d.caption,
+        bgColors: d.bgColors,
+        fontStyle: d.fontStyle,
+        overlays: d.overlays ?? const [],
+        musicUrl: musicUrl,
+        musicTitle: d.musicTitle,
+        musicPublicId: musicId,
+        audience: d.audience.mode.key,
+        audienceIds: d.audience.ids,
+      );
+      await _loadAll();
+    } catch (e) {
+      debugPrint('[STATUS] publish failed: $e');
+      _snack("Couldn't post: $e");
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
-  String _getTimeAgo(DateTime dateTime) {
-    final now = DateTime.now();
-    final diff = now.difference(dateTime);
-
-    if (diff.inMinutes < 1) return 'Just now';
-    if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
-    if (diff.inHours < 24) return '${diff.inHours}h ago';
-    return '${diff.inDays}d ago';
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
-  // ── Bottom sheets ──
+  // ── Navigation ────────────────────────────────────────────────────────────
 
-  void _showAddStatusOptions(BuildContext context) {
-    _showFlatSheet(
+  void _openViewer(List<StatusGroup> list, StatusGroup g) {
+    final uid = currentUid(context);
+    final index = list.indexOf(g);
+    if (uid == null || index < 0) return;
+    Navigator.push(
       context,
-      [
-        _sheetTile(
-          icon: Icons.camera_alt_outlined,
-          label: 'Camera',
-          onTap: () => Navigator.pop(context),
+      PageRouteBuilder(
+        opaque: true,
+        transitionDuration: const Duration(milliseconds: 200),
+        pageBuilder: (_, __, ___) => StatusViewer(
+          groups: list,
+          initialIndex: index,
+          uid: uid,
+          readReceipts: _readReceipts,
+          onSeen: (id) => _seenIds.add(id),
+          onChanged: _loadAll,
         ),
-        _sheetTile(
-          icon: Icons.photo_library_outlined,
-          label: 'Gallery',
-          onTap: () {
-            Navigator.pop(context);
-            _pickImage();
-          },
-        ),
-        _sheetTile(
-          icon: Icons.videocam_outlined,
-          label: 'Video',
-          onTap: () {
-            Navigator.pop(context);
-            _pickVideo();
-          },
-        ),
-        _sheetTile(
-          icon: Icons.text_fields,
-          label: 'Text Status',
-          onTap: () {
-            Navigator.pop(context);
-            _addTextStatus();
-          },
-        ),
-      ],
-    );
+        transitionsBuilder: (_, a, __, c) =>
+            FadeTransition(opacity: a, child: c),
+      ),
+    ).then((_) {
+      if (mounted) {
+        setState(() {});
+        _loadAll();
+      }
+    });
   }
 
-  void _showStatusMenu(BuildContext context) {
-    _showFlatSheet(
-      context,
-      [
-        _sheetTile(
-          icon: Icons.settings_outlined,
-          label: AppLocalizations.get('settings') ?? 'Settings',
-          onTap: () {
-            Navigator.pop(context);
-            Navigator.pushNamed(context, '/settings');
-          },
-        ),
-        _sheetTile(
-          icon: Icons.privacy_tip_outlined,
-          label: AppLocalizations.get('privacy') ?? 'Privacy',
-          onTap: () {
-            Navigator.pop(context);
-            Navigator.pushNamed(context, '/privacy_settings');
-          },
-        ),
-      ],
-    );
-  }
-
-  void _showFlatSheet(BuildContext context, List<Widget> children) {
-    final theme = Theme.of(context);
+  void _showCreateOptions() {
     showModalBottomSheet(
       context: context,
-      backgroundColor: theme.brightness == Brightness.dark
-          ? const Color(0xFF1F1F1F)
-          : Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
-      builder: (_) => SafeArea(
-        top: false,
+      backgroundColor: sheetBg(context),
+      shape: sheetShape,
+      builder: (ctx) => SafeArea(
         child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8),
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: 36,
-                height: 4,
-                margin: const EdgeInsets.only(bottom: 8),
-                decoration: BoxDecoration(
-                  color: theme.dividerColor,
-                  borderRadius: BorderRadius.circular(2),
-                ),
+              grabHandle(ctx),
+              const SizedBox(height: 8),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  _actionBubble(Icons.photo_camera_outlined, 'Camera', () {
+                    Navigator.pop(ctx);
+                    _pickFromCamera();
+                  }),
+                  _actionBubble(Icons.photo_library_outlined, 'Gallery', () {
+                    Navigator.pop(ctx);
+                    _pickFromGallery();
+                  }),
+                  _actionBubble(Icons.text_fields, 'Text', () {
+                    Navigator.pop(ctx);
+                    _openTextComposer();
+                  }),
+                ],
               ),
-              ...children,
+              const SizedBox(height: 12),
             ],
           ),
         ),
@@ -694,522 +255,765 @@ class _StatusScreenState extends State<StatusScreen> {
     );
   }
 
-  Widget _sheetTile({
-    required IconData icon,
-    required String label,
-    required VoidCallback onTap,
-  }) {
-    final theme = Theme.of(context);
-    return ListTile(
-      leading: Icon(icon, color: theme.colorScheme.primary),
-      title: Text(label, style: const TextStyle(fontSize: 15)),
+  Widget _actionBubble(IconData icon, String label, VoidCallback onTap) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(16),
       onTap: onTap,
-    );
-  }
-}
-
-// ============================================================================
-// STATUS VIEWER SCREEN — pure black, gradient-aware
-// ============================================================================
-class StatusViewerScreen extends StatefulWidget {
-  final Map<String, dynamic> status;
-
-  const StatusViewerScreen({super.key, required this.status});
-
-  @override
-  State<StatusViewerScreen> createState() => _StatusViewerScreenState();
-}
-
-class _StatusViewerScreenState extends State<StatusViewerScreen>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _progressController;
-  VideoPlayerController? _videoController;
-  bool _isVideoReady = false;
-  bool _isLiked = false;
-
-  // Same palette as CreateStatusScreen — must stay in sync
-  static const List<List<Color>> _textGradients = [
-    [Color(0xFF3390EC), Color(0xFF2B7CD3)],
-    [Color(0xFFE0954A), Color(0xFFC97A2F)],
-    [Color(0xFF8B7BB8), Color(0xFF6E5FA0)],
-    [Color(0xFF4FAE4F), Color(0xFF3D8B3D)],
-    [Color(0xFFE53935), Color(0xFFC62828)],
-  ];
-
-  @override
-  void initState() {
-    super.initState();
-    _initController();
-    _checkIfLiked();
-  }
-
-  void _initController() {
-    final type = widget.status['type'] ?? 'image';
-    final duration = _getDuration(type);
-
-    _progressController = AnimationController(
-      vsync: this,
-      duration: duration,
-    );
-
-    _progressController.forward().then((_) {
-      if (mounted) Navigator.pop(context);
-    });
-  }
-
-  void _checkIfLiked() {
-    final auth = Provider.of<LumaAuthProvider>(context, listen: false);
-    final userId = auth.user?.uid ?? auth.mockUserId;
-    final likes = widget.status['likes'] ?? [];
-    setState(() => _isLiked = likes.contains(userId));
-  }
-
-  Duration _getDuration(String type) {
-    switch (type) {
-      case 'video':
-        return const Duration(seconds: 30);
-      case 'text':
-        return const Duration(seconds: 5);
-      case 'image':
-      default:
-        return const Duration(seconds: 5);
-    }
-  }
-
-  void _onVideoInitialized(VideoPlayerController controller) {
-    if (!mounted) return;
-    final videoDuration = controller.value.duration;
-    if (videoDuration.inSeconds > 0) {
-      _progressController.duration = videoDuration;
-      _progressController.forward(from: _progressController.value);
-    }
-    setState(() => _isVideoReady = true);
-  }
-
-  void _pauseProgress() {
-    if (_progressController.isAnimating) _progressController.stop();
-  }
-
-  void _resumeProgress() {
-    if (!_progressController.isCompleted) _progressController.forward();
-  }
-
-  Future<void> _toggleLike(String statusId) async {
-    final auth = Provider.of<LumaAuthProvider>(context, listen: false);
-    final userId = auth.user?.uid ?? auth.mockUserId;
-    if (userId == null) return;
-
-    await StatusService.toggleLike(statusId, userId);
-    setState(() => _isLiked = !_isLiked);
-  }
-
-  void _showViewsList(String statusId) async {
-    _pauseProgress();
-    final views = await StatusService.getViews(statusId);
-
-    if (!mounted) return;
-
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: const Color(0xFF1F1F1F),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
-      builder: (context) => Container(
-        padding: const EdgeInsets.all(20),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Container(
-              width: 36,
-              height: 4,
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.15),
-                borderRadius: BorderRadius.circular(2),
-              ),
+            CircleAvatar(
+              radius: 28,
+              backgroundColor: kAccent.withOpacity(0.15),
+              child: Icon(icon, color: kAccent, size: 26),
             ),
-            const SizedBox(height: 16),
-            Text(
-              'Viewed by ${views.length}',
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            const SizedBox(height: 16),
-            if (views.isEmpty)
-              Text(
-                'No views yet',
-                style: TextStyle(color: Colors.white.withOpacity(0.5)),
-              )
-            else
-              Flexible(
-                child: ListView.builder(
-                  shrinkWrap: true,
-                  itemCount: views.length,
-                  itemBuilder: (context, index) {
-                    final view = views[index];
-                    return ListTile(
-                      leading: CircleAvatar(
-                        backgroundImage: view['avatar_url'] != null
-                            ? NetworkImage(view['avatar_url'])
-                            : null,
-                        backgroundColor: const Color(0xFF3390EC),
-                        child: view['avatar_url'] == null
-                            ? Text(
-                                (view['username'] ?? '?')[0].toUpperCase(),
-                                style: const TextStyle(color: Colors.white),
-                              )
-                            : null,
-                      ),
-                      title: Text(
-                        view['username'] ?? 'Unknown',
-                        style: const TextStyle(color: Colors.white),
-                      ),
-                      subtitle: Text(
-                        _getTimeAgo(
-                            (view['viewed_at'] as Timestamp).toDate()),
-                        style: TextStyle(
-                            color: Colors.white.withOpacity(0.5)),
-                      ),
-                    );
-                  },
-                ),
-              ),
+            const SizedBox(height: 8),
+            Text(label,
+                style:
+                    const TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
           ],
         ),
       ),
-    ).whenComplete(() => _resumeProgress());
+    );
   }
 
-  void _showReplyDialog(Map<String, dynamic> status) {
-    _pauseProgress();
-    final controller = TextEditingController();
-
-    showDialog(
+  void _showPrivacySheet() {
+    final uid = currentUid(context);
+    if (uid == null) return;
+    showModalBottomSheet(
       context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xFF1F1F1F),
-        title: const Text('Reply to Status',
-            style: TextStyle(color: Colors.white)),
-        content: TextField(
-          controller: controller,
-          style: const TextStyle(color: Colors.white),
-          decoration: InputDecoration(
-            hintText: 'Type a message...',
-            hintStyle: TextStyle(color: Colors.white.withOpacity(0.4)),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              Navigator.pop(context);
-              _resumeProgress();
-            },
-            child: Text('Cancel',
-                style: TextStyle(color: Colors.white.withOpacity(0.6))),
-          ),
-          ElevatedButton(
-            onPressed: () async {
-              if (controller.text.trim().isEmpty) return;
-              final auth =
-                  Provider.of<LumaAuthProvider>(context, listen: false);
-              final userId = auth.user?.uid ?? auth.mockUserId;
-              if (userId == null) return;
-
-              await StatusService.replyToStatus(
-                  status['id'], userId, controller.text.trim());
-              if (!mounted) return;
-              Navigator.pop(context);
-              _resumeProgress();
-
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('Reply sent!')),
-              );
-            },
-            style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF3390EC)),
-            child: const Text('Send'),
-          ),
-        ],
+      isScrollControlled: true,
+      backgroundColor: sheetBg(context),
+      shape: sheetShape,
+      builder: (_) => PrivacySheet(
+        uid: uid,
+        audience: _defaultAudience,
+        readReceipts: _readReceipts,
+        onChanged: (a, rr) => setState(() {
+          _defaultAudience = a;
+          _readReceipts = rr;
+        }),
       ),
-    ).whenComplete(() => _resumeProgress());
+    );
   }
 
-  @override
-  void dispose() {
-    _progressController.dispose();
-    _videoController?.dispose();
-    super.dispose();
+  // ── Create flows ──────────────────────────────────────────────────────────
+
+  Future<void> _pickFromCamera() async {
+    final x = await ImagePicker().pickImage(
+      source: ImageSource.camera,
+      maxWidth: 1600,
+      imageQuality: 92,
+    );
+    if (x != null) await _editAndPost(File(x.path), isVideo: false);
   }
+
+  Future<void> _pickFromGallery() async {
+    final perm = await PhotoManager.requestPermissionExtend();
+    if (!perm.isAuth) {
+      _snack('Allow photo access to pick media');
+      return;
+    }
+    if (!mounted) return;
+    final h = MediaQuery.of(context).size.height * 0.9;
+    final asset = await showModalBottomSheet<AssetEntity>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: sheetBg(context),
+      shape: sheetShape,
+      builder: (_) => SizedBox(height: h, child: const GalleryPicker()),
+    );
+    if (asset == null) return;
+    final isVideo = asset.type == AssetType.video;
+    if (isVideo && asset.videoDuration.inSeconds > 60) {
+      _snack('Videos must be 60 seconds or shorter');
+      return;
+    }
+    final file = await asset.file;
+    if (file == null) {
+      _snack("Couldn't open that file");
+      return;
+    }
+    if (!mounted) return;
+    await _editAndPost(file, isVideo: isVideo);
+  }
+
+  Future<void> _editAndPost(File file, {required bool isVideo}) async {
+    final uid = currentUid(context);
+    if (uid == null) return;
+    final draft = await Navigator.push<Draft>(
+      context,
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => MediaEditorPage(
+          file: file,
+          isVideo: isVideo,
+          uid: uid,
+          initialAudience: _defaultAudience,
+        ),
+      ),
+    );
+    if (draft != null) await _publish(draft);
+  }
+
+  Future<void> _openTextComposer() async {
+    final uid = currentUid(context);
+    if (uid == null) return;
+    final draft = await Navigator.push<Draft>(
+      context,
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => TextComposerPage(
+          uid: uid,
+          initialAudience: _defaultAudience,
+        ),
+      ),
+    );
+    if (draft != null) await _publish(draft);
+  }
+
+  // ── Build ─────────────────────────────────────────────────────────────────
 
   @override
   Widget build(BuildContext context) {
-    final status = widget.status;
-    final auth = Provider.of<LumaAuthProvider>(context, listen: false);
-    final userId = auth.user?.uid ?? auth.mockUserId;
-    final isMine = status['user_id'] == userId || status['is_mine'] == true;
-    final username = status['users']?['username'] ?? 'Unknown';
-    final avatar = status['users']?['avatar_url'];
-    final mediaUrl = status['media_url'];
-    final caption = status['caption'] ?? '';
-    final type = status['type'] ?? 'image';
-    final viewCount = status['view_count'] ?? 0;
-    final likes = status['likes'] ?? [];
-    final gradientIndex = status['gradient_index'] ?? 0;
+    final theme = Theme.of(context);
+    final searching = _searching && _query.isNotEmpty;
+    final shown = _shownAll;
+    final empty = _mine == null && _allGroups.isEmpty;
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: GestureDetector(
-        onTap: () => Navigator.pop(context),
-        onLongPressStart: (_) => _pauseProgress(),
-        onLongPressEnd: (_) => _resumeProgress(),
-        child: Stack(
-          children: [
-            Center(
-              child: type == 'text'
-                  ? Container(
-                      padding: const EdgeInsets.all(32),
-                      margin: const EdgeInsets.all(24),
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: _textGradients[gradientIndex
-                              .clamp(0, _textGradients.length - 1)],
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
+    return Stack(
+      children: [
+        Scaffold(
+          backgroundColor: theme.scaffoldBackgroundColor,
+          body: SafeArea(
+            bottom: false,
+            child: RefreshIndicator(
+              onRefresh: _loadAll,
+              color: kAccent,
+              child: CustomScrollView(
+                slivers: [
+                  SliverToBoxAdapter(child: _header(theme)),
+                  if (!_searching)
+                    SliverToBoxAdapter(child: _myRow(theme)),
+                  if (searching) ...[
+                    if (shown.isEmpty)
+                      SliverFillRemaining(
+                        hasScrollBody: false,
+                        child: Center(
+                          child: Text('No updates match "$_query"',
+                              style: theme.textTheme.bodyMedium),
                         ),
-                        borderRadius: BorderRadius.circular(20),
+                      )
+                    else ...[
+                      _sliverLabel(theme, 'Results'),
+                      SliverList.builder(
+                        itemCount: shown.length,
+                        itemBuilder: (_, i) =>
+                            _groupTile(theme, shown[i], shown),
                       ),
-                      child: Text(
-                        caption,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 26,
-                          fontWeight: FontWeight.w600,
-                          height: 1.3,
-                        ),
-                        textAlign: TextAlign.center,
+                    ],
+                  ] else ...[
+                    if (_recent.isNotEmpty) ...[
+                      _sliverLabel(theme, 'Recent updates'),
+                      SliverList.builder(
+                        itemCount: _recent.length,
+                        itemBuilder: (_, i) =>
+                            _groupTile(theme, _recent[i], _allGroups),
                       ),
-                    )
-                  : type == 'video' && mediaUrl != null
-                      ? _buildVideoPlayer(mediaUrl)
-                      : Image.network(
-                          mediaUrl ?? '',
-                          fit: BoxFit.contain,
-                          width: double.infinity,
-                          height: double.infinity,
-                          errorBuilder: (_, __, ___) => const Center(
-                            child: Icon(Icons.broken_image,
-                                color: Colors.white30, size: 64),
-                          ),
-                        ),
+                    ],
+                    if (_viewed.isNotEmpty) ...[
+                      _sliverLabel(theme, 'Viewed updates'),
+                      SliverList.builder(
+                        itemCount: _viewed.length,
+                        itemBuilder: (_, i) =>
+                            _groupTile(theme, _viewed[i], _allGroups),
+                      ),
+                    ],
+                    if (empty)
+                      SliverFillRemaining(
+                        hasScrollBody: false,
+                        child: _loading
+                            ? const Center(
+                                child:
+                                    CircularProgressIndicator(color: kAccent))
+                            : _emptyState(theme),
+                      ),
+                  ],
+                  const SliverToBoxAdapter(child: SizedBox(height: 96)),
+                ],
+              ),
             ),
+          ),
+          floatingActionButton: FloatingActionButton(
+            backgroundColor: kAccent,
+            foregroundColor: Colors.white,
+            onPressed: _showCreateOptions,
+            child: const Icon(Icons.camera_alt_outlined),
+          ),
+        ),
+        if (_busy)
+          const Positioned.fill(
+            child: ColoredBox(
+              color: Colors.black38,
+              child: Center(
+                child: CircularProgressIndicator(color: Colors.white),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
 
-            SafeArea(
-              child: Column(
+  Widget _sliverLabel(ThemeData theme, String text) => SliverToBoxAdapter(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+          child: Text(
+            text.toUpperCase(),
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.6,
+              color: theme.colorScheme.onSurface.withOpacity(0.5),
+            ),
+          ),
+        ),
+      );
+
+  Widget _header(ThemeData theme) {
+    if (_searching) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(4, 6, 8, 4),
+        child: Row(
+          children: [
+            IconButton(
+              icon: const Icon(Icons.arrow_back),
+              onPressed: () {
+                _searchCtrl.clear();
+                setState(() {
+                  _searching = false;
+                  _query = '';
+                });
+              },
+            ),
+            Expanded(
+              child: TextField(
+                controller: _searchCtrl,
+                autofocus: true,
+                onChanged: (v) => setState(() => _query = v.trim()),
+                decoration: const InputDecoration(
+                  hintText: 'Search by name or caption',
+                  border: InputBorder.none,
+                ),
+              ),
+            ),
+            if (_query.isNotEmpty)
+              IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () {
+                  _searchCtrl.clear();
+                  setState(() => _query = '');
+                },
+              ),
+          ],
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 8, 4),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              AppLocalizations.get('status') ?? 'Status',
+              style: theme.textTheme.titleLarge
+                  ?.copyWith(fontWeight: FontWeight.w700),
+            ),
+          ),
+          IconButton(
+            icon: const Icon(Icons.search),
+            onPressed: () => setState(() => _searching = true),
+          ),
+          IconButton(
+            icon: const Icon(Icons.more_vert),
+            onPressed: _showPrivacySheet,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _myRow(ThemeData theme) {
+    final mine = _mine;
+    final count = mine?.items.length ?? 0;
+    final subtitle = mine == null
+        ? 'Tap to add a status update'
+        : '${timeAgo(dt(mine.items.last['created_at']))} • '
+            '$count update${count == 1 ? '' : 's'}';
+
+    return InkWell(
+      onTap: () {
+        if (mine == null) {
+          _showCreateOptions();
+        } else {
+          _openViewer([mine], mine);
+        }
+      },
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 58,
+              height: 58,
+              child: Stack(
+                alignment: Alignment.center,
                 children: [
-                  AnimatedBuilder(
-                    animation: _progressController,
-                    builder: (context, child) {
-                      return LinearProgressIndicator(
-                        value: _progressController.value,
-                        backgroundColor: Colors.white.withOpacity(0.2),
-                        valueColor:
-                            const AlwaysStoppedAnimation(Colors.white),
-                        minHeight: 2.5,
-                      );
-                    },
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Row(
-                      children: [
-                        CircleAvatar(
-                          radius: 20,
-                          backgroundImage: avatar != null
-                              ? NetworkImage(avatar)
-                              : null,
-                          backgroundColor: const Color(0xFF3390EC),
-                          child: avatar == null
-                              ? Text(
-                                  username.isNotEmpty
-                                      ? username[0].toUpperCase()
-                                      : '?',
-                                  style: const TextStyle(color: Colors.white),
-                                )
-                              : null,
+                  if (mine != null)
+                    CustomPaint(
+                      size: const Size(58, 58),
+                      painter: SegmentRingPainter(count, false, kAccent),
+                    ),
+                  avatarOf(mine?.avatar, 'Me', 24.5),
+                  Positioned(
+                    right: 0,
+                    bottom: 0,
+                    child: GestureDetector(
+                      onTap: _showCreateOptions,
+                      child: Container(
+                        padding: const EdgeInsets.all(2),
+                        decoration: BoxDecoration(
+                          color: kAccent,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                              color: theme.scaffoldBackgroundColor, width: 2),
                         ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                username,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 15,
-                                ),
-                              ),
-                              Text(
-                                _getTimeAgo((status['created_at']
-                                        as Timestamp)
-                                    .toDate()),
-                                style: TextStyle(
-                                  color: Colors.white.withOpacity(0.6),
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        IconButton(
-                          icon: const Icon(Icons.close, color: Colors.white),
-                          onPressed: () => Navigator.pop(context),
-                        ),
-                      ],
+                        child: const Icon(Icons.add,
+                            size: 14, color: Colors.white),
+                      ),
                     ),
                   ),
                 ],
               ),
             ),
-
-            Positioned(
-              bottom: 0,
-              left: 0,
-              right: 0,
-              child: Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.bottomCenter,
-                    end: Alignment.topCenter,
-                    colors: [Colors.black.withOpacity(0.8), Colors.transparent],
-                  ),
-                ),
-                child: SafeArea(
-                  child: Row(
-                    children: [
-                      GestureDetector(
-                        onTap: () => _toggleLike(status['id']),
-                        child: Container(
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            color: Colors.white.withOpacity(0.1),
-                            shape: BoxShape.circle,
-                          ),
-                          child: Icon(
-                            Icons.favorite,
-                            color: _isLiked ? Colors.red : Colors.white,
-                            size: 22,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        '${likes.length}',
-                        style: const TextStyle(
-                            color: Colors.white, fontSize: 14),
-                      ),
-                      const SizedBox(width: 24),
-                      GestureDetector(
-                        onTap: isMine
-                            ? () => _showViewsList(status['id'])
-                            : null,
-                        child: Row(
-                          children: [
-                            Icon(
-                              Icons.remove_red_eye,
-                              color: isMine
-                                  ? Colors.white
-                                  : Colors.white.withOpacity(0.5),
-                              size: 20,
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              '$viewCount',
-                              style: TextStyle(
-                                color: isMine
-                                    ? Colors.white
-                                    : Colors.white.withOpacity(0.5),
-                                fontSize: 14,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const Spacer(),
-                      if (!isMine)
-                        GestureDetector(
-                          onTap: () => _showReplyDialog(status),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 16, vertical: 10),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF3390EC),
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                            child: const Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.reply,
-                                    color: Colors.white, size: 18),
-                                SizedBox(width: 6),
-                                Text('Reply',
-                                    style: TextStyle(
-                                        color: Colors.white,
-                                        fontWeight: FontWeight.w600)),
-                              ],
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('My status',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w600, fontSize: 15)),
+                  const SizedBox(height: 2),
+                  Text(subtitle,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurface.withOpacity(0.5))),
+                ],
               ),
             ),
-
-            if (caption.isNotEmpty && type != 'text')
-              Positioned(
-                bottom: 100,
-                left: 16,
-                right: 16,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 16, vertical: 12),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withOpacity(0.6),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Text(
-                    caption,
-                    style: const TextStyle(color: Colors.white, fontSize: 16),
-                    textAlign: TextAlign.center,
-                  ),
-                ),
-              ),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildVideoPlayer(String url) {
-    _videoController = VideoPlayerController.networkUrl(Uri.parse(url));
-    _videoController!.initialize().then((_) {
-      _onVideoInitialized(_videoController!);
-      _videoController!.play();
-    });
-    return VideoPlayer(_videoController!);
+  Widget _groupTile(ThemeData theme, StatusGroup g, List<StatusGroup> list) {
+    final uid = currentUid(context) ?? '';
+    final seen = _isSeen(g, uid);
+    final last = g.items.last;
+    return InkWell(
+      onTap: () => _openViewer(list, g),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 58,
+              height: 58,
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  CustomPaint(
+                    size: const Size(58, 58),
+                    painter:
+                        SegmentRingPainter(g.items.length, seen, kAccent),
+                  ),
+                  avatarOf(g.avatar, g.username, 24.5),
+                ],
+              ),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(g.username,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontWeight: FontWeight.w600, fontSize: 15)),
+                  const SizedBox(height: 2),
+                  Text(timeAgo(dt(last['created_at'])),
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          color: theme.colorScheme.onSurface.withOpacity(0.5))),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            _previewThumb(last),
+          ],
+        ),
+      ),
+    );
   }
 
-  String _getTimeAgo(DateTime dateTime) {
-    final now = DateTime.now();
-    final diff = now.difference(dateTime);
-    if (diff.inMinutes < 1) return 'Just now';
-    if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
-    return '${diff.inHours}h ago';
+  Widget _previewThumb(Map<String, dynamic> item) {
+    if (item['type'] == 'text') {
+      final text = (item['caption'] ?? '').toString();
+      return Container(
+        width: 46,
+        height: 46,
+        padding: const EdgeInsets.all(5),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          gradient: LinearGradient(colors: bgFor(item)),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Text(
+          text.length > 40 ? '${text.substring(0, 40)}…' : text,
+          maxLines: 3,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+              color: Colors.white, fontSize: 8, fontWeight: FontWeight.w600),
+        ),
+      );
+    }
+    if (item['type'] == 'video') {
+      return Container(
+        width: 46,
+        height: 46,
+        decoration: BoxDecoration(
+          color: Colors.black26,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: const Icon(Icons.play_circle_fill, color: Colors.white70),
+      );
+    }
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: Image.network(
+        item['media_url'] as String? ?? '',
+        width: 46,
+        height: 46,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => Container(
+          width: 46,
+          height: 46,
+          color: Colors.white10,
+          child: const Icon(Icons.image_outlined, color: Colors.white38),
+        ),
+      ),
+    );
+  }
+
+  Widget _emptyState(ThemeData theme) => Center(
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.donut_large_outlined,
+                  size: 72,
+                  color: theme.colorScheme.onSurface.withOpacity(0.15)),
+              const SizedBox(height: 16),
+              Text('No status updates',
+                  style: theme.textTheme.titleMedium
+                      ?.copyWith(fontWeight: FontWeight.w600)),
+              const SizedBox(height: 6),
+              Text(
+                'Share photos, videos or text with your contacts. '
+                'Updates disappear after 24 hours.',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurface.withOpacity(0.5)),
+              ),
+            ],
+          ),
+        ),
+      );
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// GALLERY PICKER
+// ════════════════════════════════════════════════════════════════════════════
+
+class GalleryPicker extends StatefulWidget {
+  const GalleryPicker({super.key});
+
+  @override
+  State<GalleryPicker> createState() => _GalleryPickerState();
+}
+
+class _GalleryPickerState extends State<GalleryPicker> {
+  List<AssetPathEntity> _paths = [];
+  AssetPathEntity? _album;
+  List<AssetEntity> _assets = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final paths = await PhotoManager.getAssetPathList(
+        type: RequestType.common, onlyAll: false);
+    if (!mounted) return;
+    _paths = paths;
+    _album = paths.isEmpty ? null : paths.first;
+    await _loadAssets();
+  }
+
+  Future<void> _loadAssets() async {
+    final album = _album;
+    if (album == null) {
+      setState(() {
+        _assets = [];
+        _loading = false;
+      });
+      return;
+    }
+    setState(() => _loading = true);
+    final list = await album.getAssetListPaged(page: 0, size: 200);
+    if (!mounted) return;
+    setState(() {
+      _assets = list;
+      _loading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        grabHandle(context),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Row(
+            children: [
+              IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () => Navigator.pop(context),
+              ),
+              Expanded(
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<AssetPathEntity>(
+                    value: _album,
+                    items: [
+                      for (final p in _paths)
+                        DropdownMenuItem(value: p, child: Text(p.name)),
+                    ],
+                    onChanged: (p) {
+                      if (p == null) return;
+                      setState(() => _album = p);
+                      _loadAssets();
+                    },
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator(color: kAccent))
+              : _assets.isEmpty
+                  ? const Center(child: Text('No photos or videos'))
+                  : GridView.builder(
+                      padding: const EdgeInsets.all(2),
+                      gridDelegate:
+                          const SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: 4,
+                        mainAxisSpacing: 2,
+                        crossAxisSpacing: 2,
+                      ),
+                      itemCount: _assets.length,
+                      itemBuilder: (_, i) => GalleryTile(
+                        asset: _assets[i],
+                        onTap: () => Navigator.pop(context, _assets[i]),
+                      ),
+                    ),
+        ),
+      ],
+    );
+  }
+}
+
+class GalleryTile extends StatefulWidget {
+  const GalleryTile({super.key, required this.asset, required this.onTap});
+  final AssetEntity asset;
+  final VoidCallback onTap;
+
+  @override
+  State<GalleryTile> createState() => _GalleryTileState();
+}
+
+class _GalleryTileState extends State<GalleryTile> {
+  late final Future<Uint8List?> _thumb =
+      widget.asset.thumbnailDataWithSize(const ThumbnailSize(240, 240));
+
+  @override
+  Widget build(BuildContext context) {
+    final isVideo = widget.asset.type == AssetType.video;
+    return GestureDetector(
+      onTap: widget.onTap,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          FutureBuilder<Uint8List?>(
+            future: _thumb,
+            builder: (_, s) => s.data == null
+                ? const ColoredBox(color: Colors.white10)
+                : Image.memory(s.data!, fit: BoxFit.cover, gaplessPlayback: true),
+          ),
+          if (isVideo)
+            Positioned(
+              left: 4,
+              bottom: 4,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.play_arrow, size: 14, color: Colors.white),
+                  Text(
+                    fmtDuration(widget.asset.videoDuration),
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// PRIVACY SHEET (opened from the ⋮ menu)
+// ════════════════════════════════════════════════════════════════════════════
+
+class PrivacySheet extends StatefulWidget {
+  const PrivacySheet({
+    super.key,
+    required this.uid,
+    required this.audience,
+    required this.readReceipts,
+    required this.onChanged,
+  });
+
+  final String uid;
+  final Audience audience;
+  final bool readReceipts;
+  final void Function(Audience, bool) onChanged;
+
+  @override
+  State<PrivacySheet> createState() => _PrivacySheetState();
+}
+
+class _PrivacySheetState extends State<PrivacySheet> {
+  late Audience _a = widget.audience;
+  late bool _rr = widget.readReceipts;
+
+  Future<void> _save() => FirebaseFirestore.instance
+      .collection('users')
+      .doc(widget.uid)
+      .set({
+    'status_audience': _a.mode.key,
+    'status_audience_ids': _a.ids,
+    'status_read_receipts': _rr,
+  }, SetOptions(merge: true));
+
+  Future<void> _setMode(AudienceMode m) async {
+    List<String> ids = const [];
+    if (m != AudienceMode.contacts) {
+      final picked = await pickContacts(
+          context, widget.uid, m.label, _a.mode == m ? _a.ids : const []);
+      if (picked == null) return;
+      ids = picked;
+    }
+    setState(() => _a = Audience(m, ids));
+    widget.onChanged(_a, _rr);
+    await _save();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final label = TextStyle(
+      fontSize: 12,
+      fontWeight: FontWeight.w600,
+      letterSpacing: 0.6,
+      color: theme.colorScheme.onSurface.withOpacity(0.5),
+    );
+    return SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.only(bottom: 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            grabHandle(context),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 4),
+              child: Text('Status privacy',
+                  style: theme.textTheme.titleLarge
+                      ?.copyWith(fontWeight: FontWeight.w700)),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 6),
+              child: Text('WHO CAN SEE MY UPDATES', style: label),
+            ),
+            for (final m in AudienceMode.values)
+              ListTile(
+                leading: Icon(m.icon, color: kAccent),
+                title: Text(m.label),
+                subtitle: m == _a.mode && m != AudienceMode.contacts
+                    ? Text('${_a.ids.length} selected')
+                    : null,
+                trailing: m == _a.mode
+                    ? const Icon(Icons.check_circle, color: kAccent)
+                    : null,
+                onTap: () => _setMode(m),
+              ),
+            const Divider(),
+            SwitchListTile(
+              value: _rr,
+              activeColor: kAccent,
+              title: const Text('Read receipts'),
+              subtitle: const Text(
+                  "If off, people won't see when you view their updates."),
+              onChanged: (v) {
+                setState(() => _rr = v);
+                widget.onChanged(_a, _rr);
+                _save();
+              },
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+              child: Text(
+                'Updates disappear after 24 hours. Only the people you choose '
+                'can see them.',
+                style: theme.textTheme.bodySmall,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
