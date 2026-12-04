@@ -79,7 +79,8 @@ dependencies:
   latlong2: ^0.9.1
   # NEW: Audio player for ringtone preview
   audioplayers: ^6.0.0
-
+  app_badge_plus: ^1.3.5 
+  
 dev_dependencies:
   flutter_test:
     sdk: flutter
