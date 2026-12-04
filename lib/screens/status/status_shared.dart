@@ -14,7 +14,7 @@ import '../../providers/auth_provider.dart' show LumaAuthProvider;
 // ════════════════════════════════════════════════════════════════════════════
 
 const kAccent = Color(0xFF3390EC);
-const kGiphyKey = 'YOUR_GIPHY_API_KEY'; // same key Luma Chat uses
+const kGiphyKey = '7tXB3cisPGymcszQX85JFOY6kp3Gz47T'; // same key Luma Chat uses
 
 const kStatusGradients = <List<Color>>[
   [Color(0xFF3390EC), Color(0xFF2B7CD3)],
