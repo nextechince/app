@@ -1,19 +1,54 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_slidable/flutter_slidable.dart';
-import 'package:provider/provider.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:intl/intl.dart';
+import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'dart:convert';
 
 import '../providers/auth_provider.dart' show LumaAuthProvider;
 import '../providers/chat_provider.dart';
-import 'contacts/contacts_screen.dart'; // Ensure this exists
+import '../utils/luma_toast.dart';
+import '../widgets/luma_avatar.dart';
+import 'chat/group_chat_screen.dart';
+import 'chat/chat_screen.dart';
+import 'contacts/contacts_screen.dart';
 import 'status/status_screen.dart';
 import 'settings/settings_screen.dart';
-import 'archive/archived_chats_screen.dart'; // Ensure this exists
+
+// ⚠️ Where statuses live in Firestore. If the status rings do not show up, change these
+// three names to match what CreateStatusScreen writes.
+const String _kStatusCollection = 'statuses';
+const String _kStatusTimeField = 'created_at';
+const Duration _kStatusLife = Duration(hours: 24);
+
+// ─── JSON helpers so chats (with Timestamps) can be saved on the phone ───
+dynamic _toJsonSafe(dynamic v) {
+  if (v == null || v is num || v is String || v is bool) return v;
+  if (v is Timestamp) return {'__ts': v.millisecondsSinceEpoch};
+  if (v is DateTime) return {'__ts': v.millisecondsSinceEpoch};
+  if (v is Map) return v.map((k, val) => MapEntry(k.toString(), _toJsonSafe(val)));
+  if (v is Iterable) return v.map(_toJsonSafe).toList();
+  return null; // FieldValue, GeoPoint, etc.
+}
+
+dynamic _fromJsonSafe(dynamic v) {
+  if (v is Map) {
+    if (v.length == 1 && v['__ts'] is num) {
+      return Timestamp.fromMillisecondsSinceEpoch((v['__ts'] as num).toInt());
+    }
+    return v.map((k, val) => MapEntry(k.toString(), _fromJsonSafe(val)));
+  }
+  if (v is List) return v.map(_fromJsonSafe).toList();
+  return v;
+}
+
+Map<String, dynamic> _asMap(dynamic v) => v is Map ? Map<String, dynamic>.from(v) : <String, dynamic>{};
 
 class MainAppScreen extends StatefulWidget {
   const MainAppScreen({super.key});
@@ -28,18 +63,43 @@ class _MainAppScreenState extends State<MainAppScreen> {
   final Map<String, Map<String, dynamic>> _userCache = {};
   final Set<String> _inFlight = {};
   List<String> _myBlockedUsers = [];
-  
+
+  StreamSubscription? _blockedSub;
+  StreamSubscription? _statusSub;
+  Timer? _saveDebounce;
+  final ValueNotifier<int> _tick = ValueNotifier<int>(0); // refreshes the archived page too
+
+  // Selection mode (long press on a chat)
+  final Set<String> _selectedChats = {};
+  bool get _selectionMode => _selectedChats.isNotEmpty;
+
   // Folder state
-  List<Map<String, dynamic>> _folders = []; 
+  List<Map<String, dynamic>> _folders = [];
+
+  // 🟢 OFFLINE copies (restored from the phone before the internet answers)
+  List<Map<String, dynamic>> _cachedChats = [];
+  final Map<String, int> _statusTimes = {}; // uid → latest status time (ms)
+
+  // Unread
+  final Map<String, int> _channelUnread = {};
+  final Map<String, int> _channelUnreadStamp = {};
+  final Map<String, int> _channelFailAt = {};
+  final Set<String> _channelBusy = {};
+  final Map<String, int> _seenAt = {}; // chats opened from here (hide badge instantly)
+
+  // Instant (optimistic) archive / mute so the list reacts even when offline
+  final Map<String, bool> _archivedOverride = {};
+  final Map<String, bool> _mutedOverride = {};
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
       final auth = Provider.of<LumaAuthProvider>(context, listen: false);
       final chat = Provider.of<ChatProvider>(context, listen: false);
-      
-      _loadLocalChats(chat);
+
+      await _loadCaches();
+      if (!mounted) return;
 
       if (auth.mockUserId != null) {
         chat.setMockUser(auth.mockUserId!);
@@ -47,24 +107,74 @@ class _MainAppScreenState extends State<MainAppScreen> {
         chat.loadChats();
       }
       _listenToMyBlockedUsers();
+      _listenToStatuses();
       _loadFolders();
     });
   }
 
-  // ═══════════════════════════════════════════════════════════════════════
-  // OFFLINE MODE & LOCAL STORAGE
-  // ═══════════════════════════════════════════════════════════════════════
-  Future<void> _loadLocalChats(ChatProvider chat) async {
-    final prefs = await SharedPreferences.getInstance();
-    final cached = prefs.getString('cached_chats');
-    if (cached != null) {
-      // You can implement loading cached chats here if ChatProvider supports it
-    }
+  @override
+  void dispose() {
+    _blockedSub?.cancel();
+    _statusSub?.cancel();
+    _saveDebounce?.cancel();
+    _tick.dispose();
+    super.dispose();
   }
 
-  Future<void> _saveChatsLocally(List<Map<String, dynamic>> chats) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('cached_chats', jsonEncode(chats));
+  // ═══════════════════════════════════════════════════════════════════════
+  // OFFLINE MODE: everything is saved on the phone and restored on start
+  // ═══════════════════════════════════════════════════════════════════════
+  Future<void> _loadCaches() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
+      final rawChats = prefs.getString('cached_chats');
+      if (rawChats != null) {
+        _cachedChats = (jsonDecode(rawChats) as List).map((e) => _asMap(_fromJsonSafe(e))).toList();
+      }
+
+      final rawUsers = prefs.getString('cached_users');
+      if (rawUsers != null) {
+        (jsonDecode(rawUsers) as Map).forEach((k, v) => _userCache.putIfAbsent(k.toString(), () => _asMap(v)));
+      }
+
+      final rawStatus = prefs.getString('cached_status_times');
+      if (rawStatus != null) {
+        (jsonDecode(rawStatus) as Map).forEach((k, v) {
+          if (v is num) _statusTimes[k.toString()] = v.toInt();
+        });
+      }
+
+      final rawUnread = prefs.getString('cached_channel_unread');
+      if (rawUnread != null) {
+        (jsonDecode(rawUnread) as Map).forEach((k, v) {
+          if (v is num) _channelUnread[k.toString()] = v.toInt();
+        });
+      }
+    } catch (_) {}
+    if (mounted) setState(() {});
+  }
+
+  void _scheduleSaveChats(List<Map<String, dynamic>> chats) {
+    _saveDebounce?.cancel();
+    _saveDebounce = Timer(const Duration(milliseconds: 900), () async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString('cached_chats', jsonEncode(chats.map(_toJsonSafe).toList()));
+      } catch (_) {}
+    });
+  }
+
+  Future<void> _saveSmall(String key, Object value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(key, jsonEncode(value));
+    } catch (_) {}
+  }
+
+  List<Map<String, dynamic>> _allChats() {
+    final p = context.read<ChatProvider>();
+    return p.chats.isNotEmpty ? p.chats : _cachedChats;
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -100,7 +210,10 @@ class _MainAppScreenState extends State<MainAppScreen> {
           TextButton(
             onPressed: () {
               final name = ctrl.text.trim();
-              if (name.isEmpty) return;
+              if (name.isEmpty) {
+                LumaToast.warning(ctx, 'Type a folder name first');
+                return;
+              }
               setState(() {
                 _folders.add({
                   'id': DateTime.now().millisecondsSinceEpoch.toString(),
@@ -110,6 +223,7 @@ class _MainAppScreenState extends State<MainAppScreen> {
               });
               _saveFolders();
               Navigator.pop(ctx);
+              LumaToast.success(context, 'Folder "$name" created');
             },
             child: const Text('Create'),
           ),
@@ -118,7 +232,9 @@ class _MainAppScreenState extends State<MainAppScreen> {
     );
   }
 
-  void _addChatToFolder(String chatId) {
+  /// Adds the given chats to a folder (or removes them if they are all already in it).
+  void _addChatsToFolder(List<String> chatIds) {
+    if (chatIds.isEmpty) return;
     if (_folders.isEmpty) {
       _showCreateFolderDialog();
       return;
@@ -127,24 +243,29 @@ class _MainAppScreenState extends State<MainAppScreen> {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Add to Folder'),
+        title: Text(chatIds.length == 1 ? 'Add to Folder' : 'Add ${chatIds.length} chats to Folder'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: _folders.map((f) {
-            final isIn = (f['chatIds'] as List).contains(chatId);
+            final list = f['chatIds'] as List;
+            final allIn = chatIds.every((id) => list.contains(id));
             return ListTile(
               title: Text(f['name']),
-              trailing: Icon(isIn ? Icons.check_circle : Icons.circle_outlined, color: isIn ? Colors.green : Colors.grey),
+              trailing: Icon(allIn ? Icons.check_circle : Icons.circle_outlined, color: allIn ? Colors.green : Colors.grey),
               onTap: () {
                 setState(() {
-                  if (isIn) {
-                    (f['chatIds'] as List).remove(chatId);
+                  if (allIn) {
+                    list.removeWhere((id) => chatIds.contains(id));
                   } else {
-                    (f['chatIds'] as List).add(chatId);
+                    for (final id in chatIds) {
+                      if (!list.contains(id)) list.add(id);
+                    }
                   }
                 });
                 _saveFolders();
                 Navigator.pop(ctx);
+                _clearSelection();
+                LumaToast.success(context, allIn ? 'Removed from ${f['name']}' : 'Added to ${f['name']}');
               },
             );
           }).toList(),
@@ -156,6 +277,8 @@ class _MainAppScreenState extends State<MainAppScreen> {
     );
   }
 
+  void _addChatToFolder(String chatId) => _addChatsToFolder([chatId]);
+
   void _editFolder(int index) {
     final ctrl = TextEditingController(text: _folders[index]['name']);
     showDialog(
@@ -166,9 +289,13 @@ class _MainAppScreenState extends State<MainAppScreen> {
         actions: [
           TextButton(
             onPressed: () {
-              setState(() => _folders.removeAt(index));
+              setState(() {
+                _folders.removeAt(index);
+                if (_folderIndex > _folders.length) _folderIndex = 0;
+              });
               _saveFolders();
               Navigator.pop(ctx);
+              LumaToast.info(context, 'Folder deleted');
             },
             child: const Text('Delete', style: TextStyle(color: Colors.red)),
           ),
@@ -178,6 +305,7 @@ class _MainAppScreenState extends State<MainAppScreen> {
               setState(() => _folders[index]['name'] = ctrl.text.trim());
               _saveFolders();
               Navigator.pop(ctx);
+              LumaToast.success(context, 'Folder renamed');
             },
             child: const Text('Save'),
           ),
@@ -187,7 +315,7 @@ class _MainAppScreenState extends State<MainAppScreen> {
   }
 
   // ═══════════════════════════════════════════════════════════════════════
-  // BLOCKED USERS & FETCHING
+  // BLOCKED USERS, STATUSES & FETCHING
   // ═══════════════════════════════════════════════════════════════════════
   String get _myUid {
     final auth = Provider.of<LumaAuthProvider>(context, listen: false);
@@ -199,12 +327,51 @@ class _MainAppScreenState extends State<MainAppScreen> {
   void _listenToMyBlockedUsers() {
     final uid = _myUid;
     if (uid.isEmpty) return;
-    FirebaseFirestore.instance.collection('users').doc(uid).snapshots().listen((doc) {
+    _blockedSub = FirebaseFirestore.instance.collection('users').doc(uid).snapshots().listen((doc) {
       if (!mounted || !doc.exists) return;
       setState(() {
         _myBlockedUsers = List<String>.from(doc.data()?['blocked_users'] ?? []);
       });
-    });
+    }, onError: (_) {});
+  }
+
+  /// Users who posted a status in the last 24 hours get a ring around their picture.
+  void _listenToStatuses() {
+    try {
+      final cutoff = Timestamp.fromDate(DateTime.now().subtract(_kStatusLife));
+      _statusSub = FirebaseFirestore.instance
+          .collection(_kStatusCollection)
+          .where(_kStatusTimeField, isGreaterThan: cutoff)
+          .orderBy(_kStatusTimeField, descending: true)
+          .limit(300)
+          .snapshots()
+          .listen((snap) {
+        final times = <String, int>{};
+        for (final d in snap.docs) {
+          final m = d.data();
+          final uid = (m['user_id'] ?? m['uid'] ?? m['owner_id'] ?? m['author_id'] ?? m['sender_id'])?.toString();
+          if (uid == null || uid.isEmpty) continue;
+          final exp = m['expires_at'];
+          if (exp is Timestamp && exp.toDate().isBefore(DateTime.now())) continue;
+          final t = m[_kStatusTimeField];
+          final ms = t is Timestamp ? t.millisecondsSinceEpoch : DateTime.now().millisecondsSinceEpoch;
+          if (ms > (times[uid] ?? 0)) times[uid] = ms;
+        }
+        if (!mounted) return;
+        setState(() {
+          _statusTimes
+            ..clear()
+            ..addAll(times);
+        });
+        _saveSmall('cached_status_times', times);
+      }, onError: (_) {});
+    } catch (_) {}
+  }
+
+  bool _hasStatus(String? uid) {
+    if (uid == null || uid.isEmpty) return false;
+    final t = _statusTimes[uid];
+    return t != null && DateTime.now().millisecondsSinceEpoch - t < _kStatusLife.inMilliseconds;
   }
 
   Future<void> _fetchOtherUser(String uid) async {
@@ -221,11 +388,14 @@ class _MainAppScreenState extends State<MainAppScreen> {
           'avatar_url': d['avatar_url'],
           'email': d['email'],
           'is_bot': d['is_bot'] == true,
-          'is_premium': d['is_premium'] == true, 
+          'is_premium': d['is_premium'] == true,
         };
+        _saveSmall('cached_users', _userCache);
       }
+    } catch (_) {
     } finally {
       if (mounted) setState(() {});
+      _tick.value++;
       _inFlight.remove(uid);
     }
   }
@@ -243,6 +413,391 @@ class _MainAppScreenState extends State<MainAppScreen> {
     return DateFormat('MM/dd/yy').format(dt);
   }
 
+  int _lastMs(Map<String, dynamic>? c) {
+    final t = c?['last_message_at'];
+    if (t is Timestamp) return t.millisecondsSinceEpoch;
+    if (t is num) return t.toInt();
+    return 0;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // UNREAD COUNTS
+  //  • direct + group chats: counters kept on the chat by the server (unread_counts.<uid>)
+  //  • channels: posts newer than the device's read pointer (chlr_<id>)
+  // ═══════════════════════════════════════════════════════════════════════
+  int _unreadFor(Map<String, dynamic> chat) {
+    final id = chat['id'] as String? ?? '';
+    final type = chat['type'] as String? ?? 'direct';
+
+    final seen = _seenAt[id];
+    if (seen != null) {
+      if (_lastMs(chat) > seen) {
+        _seenAt.remove(id); // a newer message arrived after you opened it
+      } else {
+        return 0;
+      }
+    }
+
+    if (type == 'channel') return _channelUnread[id] ?? 0;
+
+    final fromProvider = (chat['unread_count'] as num?)?.toInt() ?? 0;
+    var fromServer = 0;
+    final counters = chat['unread_counts'];
+    if (counters is Map) {
+      final v = counters[_myUid];
+      if (v is num) fromServer = v.toInt();
+    }
+    return math.max(fromProvider, fromServer);
+  }
+
+  Future<void> _refreshChannelUnread(String chatId, int stamp) async {
+    if (_channelBusy.contains(chatId)) return;
+    final failed = _channelFailAt[chatId];
+    if (failed != null && DateTime.now().millisecondsSinceEpoch - failed < 30000) return;
+    _channelBusy.add(chatId);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      var lr = prefs.getInt('chlr_$chatId');
+      if (lr == null) {
+        lr = DateTime.now().millisecondsSinceEpoch;
+        await prefs.setInt('chlr_$chatId', lr);
+      }
+      final snap = await FirebaseFirestore.instance
+          .collection('chats')
+          .doc(chatId)
+          .collection('messages')
+          .where('created_at', isGreaterThan: Timestamp.fromMillisecondsSinceEpoch(lr))
+          .where('created_at', isLessThanOrEqualTo: Timestamp.now())
+          .count()
+          .get()
+          .timeout(const Duration(seconds: 8));
+      _channelUnread[chatId] = snap.count ?? 0;
+      _channelUnreadStamp[chatId] = stamp;
+      _channelFailAt.remove(chatId);
+      _saveSmall('cached_channel_unread', _channelUnread);
+      if (mounted) setState(() {});
+    } catch (_) {
+      _channelFailAt[chatId] = DateTime.now().millisecondsSinceEpoch; // offline: keep the saved number
+    } finally {
+      _channelBusy.remove(chatId);
+    }
+  }
+
+  /// Opening a chat clears its badge right away (and on the server, so it stays cleared).
+  void _markSeen(String chatId) {
+    Map<String, dynamic>? chat;
+    for (final c in _allChats()) {
+      if (c['id'] == chatId) {
+        chat = c;
+        break;
+      }
+    }
+    _seenAt[chatId] = _lastMs(chat);
+    _channelUnread[chatId] = 0;
+    SharedPreferences.getInstance().then((p) => p.setInt('chlr_$chatId', DateTime.now().millisecondsSinceEpoch));
+
+    final me = _myUid;
+    if (me.isNotEmpty && (chat?['type'] ?? 'direct') != 'channel') {
+      FirebaseFirestore.instance
+          .collection('chats')
+          .doc(chatId)
+          .update(<Object, Object?>{FieldPath(['unread_counts', me]): 0}).catchError((_) {});
+    }
+    if (mounted) setState(() {});
+    _tick.value++;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // OPENING CHATS
+  // ═══════════════════════════════════════════════════════════════════════
+  Future<void> _openChat({
+    required String chatId,
+    required String name,
+    required String? avatar,
+    required bool isGroup,
+    required bool isChannel,
+    required String? otherUserId,
+  }) async {
+    if (!isChannel && !isGroup && (otherUserId == null || otherUserId.isEmpty)) {
+      LumaToast.error(context, 'Could not find the other user for this chat');
+      return;
+    }
+
+    _markSeen(chatId);
+
+    if (isChannel) {
+      await Navigator.pushNamed(context, '/channel', arguments: {'channelId': chatId, 'channelName': name});
+    } else if (isGroup) {
+      await Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => GroupChatScreen(chatId: chatId, chatName: name, chatAvatar: avatar)),
+      );
+    } else {
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => ChatScreen(chatId: chatId, chatName: name, chatAvatar: avatar, otherUserId: otherUserId!),
+        ),
+      );
+    }
+    if (mounted) _markSeen(chatId); // messages that arrived while you were inside
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // SELECTION MODE
+  // ═══════════════════════════════════════════════════════════════════════
+  void _toggleSelect(String chatId) {
+    setState(() {
+      if (!_selectedChats.remove(chatId)) _selectedChats.add(chatId);
+    });
+  }
+
+  void _clearSelection() {
+    if (_selectedChats.isEmpty || !mounted) return;
+    setState(() => _selectedChats.clear());
+  }
+
+  Map<String, dynamic>? _chatById(String id) {
+    for (final c in _allChats()) {
+      if (c['id'] == id) return c;
+    }
+    return null;
+  }
+
+  List<Map<String, dynamic>> _selectedChatMaps() =>
+      _selectedChats.map(_chatById).whereType<Map<String, dynamic>>().toList();
+
+  bool _isMutedFor(Map<String, dynamic> c) {
+    final id = c['id'] as String? ?? '';
+    final real = List<String>.from(c['muted_for'] ?? []).contains(_myUid);
+    final o = _mutedOverride[id];
+    if (o != null) {
+      if (o == real) {
+        _mutedOverride.remove(id);
+      } else {
+        return o;
+      }
+    }
+    return real;
+  }
+
+  bool _isArchived(Map<String, dynamic> c) {
+    final id = c['id'] as String? ?? '';
+    final mine = _asMap(_asMap(c['participants_data'])[_myUid]);
+    final real = mine['is_archived'] == true;
+    final o = _archivedOverride[id];
+    if (o != null) {
+      if (o == real) {
+        _archivedOverride.remove(id);
+      } else {
+        return o;
+      }
+    }
+    return real;
+  }
+
+  Future<void> _bulkPin() async {
+    final chats = _selectedChatMaps();
+    if (chats.isEmpty) return;
+    final provider = context.read<ChatProvider>();
+    final allPinned = chats.every((c) => c['is_pinned'] == true);
+    for (final c in chats) {
+      final pinned = c['is_pinned'] == true;
+      // togglePinChat flips the state, so only call it for chats that need to change
+      if (allPinned ? pinned : !pinned) {
+        await provider.togglePinChat(c['id'] as String);
+      }
+    }
+    _clearSelection();
+    if (mounted) LumaToast.success(context, allPinned ? 'Unpinned' : 'Pinned to the top');
+  }
+
+  Future<void> _bulkMute() async {
+    final chats = _selectedChatMaps();
+    if (chats.isEmpty) return;
+    final allMuted = chats.every(_isMutedFor);
+    _setMuted(chats.map((c) => c['id'] as String).toList(), !allMuted);
+    _clearSelection();
+  }
+
+  void _setMuted(List<String> ids, bool mute) {
+    final myUid = _myUid;
+    if (myUid.isEmpty || ids.isEmpty) return;
+    setState(() {
+      for (final id in ids) {
+        _mutedOverride[id] = mute;
+      }
+    });
+    _tick.value++;
+    final batch = FirebaseFirestore.instance.batch();
+    for (final id in ids) {
+      batch.update(FirebaseFirestore.instance.collection('chats').doc(id), {
+        'muted_for': mute ? FieldValue.arrayUnion([myUid]) : FieldValue.arrayRemove([myUid]),
+      });
+    }
+    // not awaited: works offline and syncs later
+    batch.commit().then((_) {
+      if (mounted) context.read<ChatProvider>().loadChats();
+    }).catchError((_) {
+      if (!mounted) return;
+      setState(() {
+        for (final id in ids) {
+          _mutedOverride.remove(id);
+        }
+      });
+      LumaToast.error(context, 'Could not update notifications');
+    });
+    LumaToast.success(context, mute ? 'Notifications muted' : 'Notifications on');
+  }
+
+  /// Archive / unarchive. The list updates instantly and syncs when the network is back.
+  void _setArchived(List<String> ids, bool archived) {
+    final me = _myUid;
+    if (me.isEmpty || ids.isEmpty) return;
+    setState(() {
+      for (final id in ids) {
+        _archivedOverride[id] = archived;
+      }
+    });
+    _tick.value++;
+
+    final batch = FirebaseFirestore.instance.batch();
+    for (final id in ids) {
+      batch.update(FirebaseFirestore.instance.collection('chats').doc(id), <Object, Object?>{
+        FieldPath(['participants_data', me, 'is_archived']): archived,
+        FieldPath(['participants_data', me, 'archived_at']): archived ? FieldValue.serverTimestamp() : FieldValue.delete(),
+      });
+    }
+    batch.commit().then((_) {
+      if (mounted) context.read<ChatProvider>().loadChats();
+    }).catchError((_) {
+      if (!mounted) return;
+      setState(() {
+        for (final id in ids) {
+          _archivedOverride.remove(id);
+        }
+      });
+      _tick.value++;
+      LumaToast.error(context, 'Could not ${archived ? 'archive' : 'unarchive'}');
+    });
+
+    final n = ids.length;
+    LumaToast.success(
+      context,
+      archived ? (n == 1 ? 'Chat archived' : '$n chats archived') : (n == 1 ? 'Chat moved back' : '$n chats moved back'),
+      actionLabel: 'Undo',
+      onAction: () => _setArchived(ids, !archived),
+    );
+  }
+
+  Future<void> _bulkArchive() async {
+    final ids = _selectedChats.toList();
+    if (ids.isEmpty) return;
+    _setArchived(ids, true);
+    _clearSelection();
+  }
+
+  Future<void> _bulkDelete() async {
+    final ids = _selectedChats.toList();
+    if (ids.isEmpty) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(ids.length == 1 ? 'Delete chat?' : 'Delete ${ids.length} chats?'),
+        content: const Text('This cannot be undone.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete', style: TextStyle(color: Colors.red))),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final provider = context.read<ChatProvider>();
+    var failed = 0;
+    for (final id in ids) {
+      try {
+        await provider.deleteChat(id);
+      } catch (_) {
+        failed++;
+      }
+    }
+    _clearSelection();
+    if (!mounted) return;
+    if (failed == 0) {
+      LumaToast.success(context, ids.length == 1 ? 'Chat deleted' : '${ids.length} chats deleted');
+    } else {
+      LumaToast.error(context, 'Could not delete $failed chat${failed == 1 ? '' : 's'}');
+    }
+  }
+
+  Future<void> _blockSelected(String otherUserId, bool isBlocked) async {
+    final provider = context.read<ChatProvider>();
+    try {
+      if (isBlocked) {
+        await provider.unblockUser(otherUserId);
+      } else {
+        await provider.blockUser(otherUserId);
+      }
+      if (mounted) LumaToast.success(context, isBlocked ? 'User unblocked' : 'User blocked');
+    } catch (_) {
+      if (mounted) LumaToast.error(context, 'Something went wrong. Try again');
+    }
+    _clearSelection();
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // ARCHIVED CHATS (built in here, uses the exact same rule as the main list)
+  // ═══════════════════════════════════════════════════════════════════════
+  List<Map<String, dynamic>> _archivedChats() => _allChats().where(_isArchived).toList();
+
+  void _openArchived() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (routeCtx) {
+          final theme = Theme.of(routeCtx);
+          return Scaffold(
+            appBar: AppBar(title: const Text('Archived chats')),
+            body: Consumer<ChatProvider>(
+              builder: (_, __, ___) => ValueListenableBuilder<int>(
+                valueListenable: _tick,
+                builder: (_, __, ___) {
+                  final list = _archivedChats();
+                  if (list.isEmpty) {
+                    return Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(32),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.inventory_2_outlined, size: 72, color: theme.colorScheme.onSurface.withOpacity(0.15)),
+                            const SizedBox(height: 16),
+                            Text('No archived chats', style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600)),
+                            const SizedBox(height: 6),
+                            Text(
+                              'Swipe a chat to the left and tap Archive to keep it out of your list.',
+                              textAlign: TextAlign.center,
+                              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurface.withOpacity(0.5)),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }
+                  return ListView.builder(
+                    padding: const EdgeInsets.only(top: 4, bottom: 24),
+                    itemCount: list.length,
+                    itemBuilder: (_, i) => _buildChatTile(list[i], archivedView: true),
+                  );
+                },
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   // ═══════════════════════════════════════════════════════════════════════
   // BUILD
   // ═══════════════════════════════════════════════════════════════════════
@@ -251,7 +806,12 @@ class _MainAppScreenState extends State<MainAppScreen> {
     return PopScope(
       canPop: false,
       onPopInvoked: (didPop) {
-        if (!didPop) SystemNavigator.pop();
+        if (didPop) return;
+        if (_selectionMode) {
+          _clearSelection();
+        } else {
+          SystemNavigator.pop();
+        }
       },
       child: Scaffold(
         backgroundColor: Theme.of(context).scaffoldBackgroundColor,
@@ -269,45 +829,38 @@ class _MainAppScreenState extends State<MainAppScreen> {
     );
   }
 
+  // ═══════════════════════════════════════════════════════════════════════
+  // BOTTOM NAV: floating capsule, the active tab sits in a glowing circle
+  // ═══════════════════════════════════════════════════════════════════════
   Widget _buildBottomNav() {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final auth = context.watch<LumaAuthProvider>();
+    context.watch<ChatProvider>(); // so the Chats badge updates live
     final avatar = auth.userPhotoUrl;
 
-    return Container(
-      decoration: BoxDecoration(
-        color: isDark ? const Color(0xFF000000) : Colors.white,
-        border: Border(top: BorderSide(color: isDark ? const Color(0xFF1A1A1A) : const Color(0xFFE4E4E5), width: 0.5)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: SizedBox(
-          height: 56,
+    final unreadChats = _allChats().where((c) => !_isArchived(c) && !_isMutedFor(c) && _unreadFor(c) > 0).length;
+
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+        child: Container(
+          height: MediaQuery.sizeOf(context).height < 480 ? 58 : 70,
+          decoration: BoxDecoration(
+            color: isDark ? const Color(0xFF15151A) : Colors.white,
+            borderRadius: BorderRadius.circular(35),
+            border: Border.all(color: isDark ? Colors.white.withOpacity(0.07) : Colors.black.withOpacity(0.05)),
+            boxShadow: [
+              BoxShadow(color: Colors.black.withOpacity(isDark ? 0.55 : 0.12), blurRadius: 22, offset: const Offset(0, 8)),
+            ],
+          ),
           child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
             children: [
-              _bottomNavItem(icon: Icons.chat_bubble, label: 'Chats', index: 0),
-              _bottomNavItem(icon: Icons.donut_large, label: 'Status', index: 1),
-              _bottomNavItem(icon: Icons.settings, label: 'Settings', index: 2),
-              
-              // PROFILE TAB
-              GestureDetector(
-                onTap: () => Navigator.pushNamed(context, '/profile'),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    CircleAvatar(
-                      radius: 12,
-                      backgroundColor: theme.colorScheme.primary.withOpacity(0.15),
-                      backgroundImage: (avatar != null && avatar.isNotEmpty) ? NetworkImage(avatar) : null,
-                      child: (avatar == null || avatar.isEmpty) ? Icon(Icons.person, size: 14, color: theme.colorScheme.primary) : null,
-                    ),
-                    const SizedBox(height: 2),
-                    Text('Profile', style: TextStyle(fontSize: 11, color: theme.colorScheme.onSurface.withOpacity(0.5))),
-                  ],
-                ),
-              ),
+              _navItem(index: 0, icon: Icons.forum_rounded, label: 'Chats', badge: unreadChats),
+              _navItem(index: 1, icon: Icons.motion_photos_on_rounded, label: 'Status', dot: _hasStatus(_myUid) == false && _statusTimes.isNotEmpty),
+              _navItem(index: 2, icon: Icons.settings_rounded, label: 'Settings'),
+              _profileNavItem(avatar),
             ],
           ),
         ),
@@ -315,20 +868,113 @@ class _MainAppScreenState extends State<MainAppScreen> {
     );
   }
 
-  Widget _bottomNavItem({required IconData icon, required String label, required int index}) {
+  Widget _navItem({required int index, required IconData icon, required String label, int badge = 0, bool dot = false}) {
     final theme = Theme.of(context);
     final selected = index == _bottomIndex;
-    final color = selected ? theme.colorScheme.primary : theme.colorScheme.onSurface.withOpacity(0.5);
+    final compact = MediaQuery.sizeOf(context).height < 480; // short window: icons only
+    final primary = theme.colorScheme.primary;
+    final idle = theme.colorScheme.onSurface.withOpacity(0.5);
 
     return Expanded(
-      child: InkWell(
-        onTap: () => setState(() => _bottomIndex = index),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          if (_bottomIndex != index) HapticFeedback.selectionClick();
+          setState(() {
+            _bottomIndex = index;
+            _selectedChats.clear();
+          });
+        },
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(icon, size: 24, color: color),
-            const SizedBox(height: 2),
-            Text(label, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: color)),
+            Stack(
+              clipBehavior: Clip.none,
+              children: [
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 260),
+                  curve: Curves.easeOutBack,
+                  width: selected ? (compact ? 40 : 44) : (compact ? 34 : 36),
+                  height: selected ? (compact ? 40 : 44) : (compact ? 34 : 36),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: selected
+                        ? LinearGradient(
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                            colors: [primary, Color.lerp(primary, const Color(0xFFB45CFF), 0.5)!],
+                          )
+                        : null,
+                    boxShadow: selected ? [BoxShadow(color: primary.withOpacity(0.45), blurRadius: 14, offset: const Offset(0, 4))] : null,
+                  ),
+                  child: Icon(icon, size: selected ? 24 : 23, color: selected ? Colors.white : idle),
+                ),
+                if (badge > 0)
+                  Positioned(
+                    top: -3,
+                    right: -5,
+                    child: Container(
+                      constraints: const BoxConstraints(minWidth: 18),
+                      height: 18,
+                      padding: const EdgeInsets.symmetric(horizontal: 5),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFF3B5C),
+                        borderRadius: BorderRadius.circular(9),
+                        border: Border.all(color: theme.brightness == Brightness.dark ? const Color(0xFF15151A) : Colors.white, width: 1.5),
+                      ),
+                      child: Text(badge > 99 ? '99+' : '$badge', style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.w800)),
+                    ),
+                  )
+                else if (dot && !selected)
+                  Positioned(
+                    top: 2,
+                    right: 0,
+                    child: Container(
+                      width: 9,
+                      height: 9,
+                      decoration: BoxDecoration(color: primary, shape: BoxShape.circle, border: Border.all(color: theme.scaffoldBackgroundColor, width: 1.5)),
+                    ),
+                  ),
+              ],
+            ),
+            if (!compact)
+            AnimatedDefaultTextStyle(
+              duration: const Duration(milliseconds: 200),
+              style: TextStyle(fontSize: 10.5, fontWeight: selected ? FontWeight.w800 : FontWeight.w500, color: selected ? primary : idle),
+              child: Padding(padding: const EdgeInsets.only(top: 2), child: Text(label)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _profileNavItem(String? avatar) {
+    final theme = Theme.of(context);
+    final idle = theme.colorScheme.onSurface.withOpacity(0.5);
+    final compact = MediaQuery.sizeOf(context).height < 480;
+    return Expanded(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          HapticFeedback.selectionClick();
+          Navigator.pushNamed(context, '/profile');
+        },
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Container(
+              width: 36,
+              height: 36,
+              alignment: Alignment.center,
+              child: LumaAvatar(url: avatar, radius: 17, fallbackIcon: Icons.person, showRing: _hasStatus(_myUid)),
+            ),
+            if (!compact)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text('Profile', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w500, color: idle)),
+            ),
           ],
         ),
       ),
@@ -336,18 +982,19 @@ class _MainAppScreenState extends State<MainAppScreen> {
   }
 
   // ═══════════════════════════════════════════════════════════════════════
-  // FAB (NOW OPENS CONTACTS SCREEN)
+  // FAB (opens contacts screen)
   // ═══════════════════════════════════════════════════════════════════════
   Widget? _buildFAB() {
-    if (_bottomIndex != 0) return null;
+    if (_bottomIndex != 0 || _selectionMode) return null;
     return Padding(
-      padding: const EdgeInsets.only(bottom: 16.0, right: 8.0),
+      padding: const EdgeInsets.only(bottom: 2.0, right: 6.0),
       child: FloatingActionButton(
         backgroundColor: const Color(0xFF3390EC),
         foregroundColor: Colors.white,
-        elevation: 3,
+        elevation: 4,
         shape: const CircleBorder(),
         onPressed: () {
+          HapticFeedback.lightImpact();
           Navigator.push(context, MaterialPageRoute(builder: (_) => const ContactsScreen()));
         },
         child: const Icon(Icons.add_comment, size: 26),
@@ -363,7 +1010,17 @@ class _MainAppScreenState extends State<MainAppScreen> {
       bottom: false,
       child: Column(
         children: [
-          _buildChatsAppBar(),
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 200),
+            transitionBuilder: (child, anim) => FadeTransition(
+              opacity: anim,
+              child: SlideTransition(
+                position: Tween<Offset>(begin: const Offset(0, -0.15), end: Offset.zero).animate(anim),
+                child: child,
+              ),
+            ),
+            child: _selectionMode ? _buildSelectionBar() : _buildChatsAppBar(),
+          ),
           _buildFolderPills(),
           Expanded(child: _buildChatsList()),
         ],
@@ -376,19 +1033,16 @@ class _MainAppScreenState extends State<MainAppScreen> {
     final auth = context.watch<LumaAuthProvider>();
     final avatar = auth.userPhotoUrl;
     final isDark = theme.brightness == Brightness.dark;
+    final archivedCount = _allChats().where(_isArchived).length;
 
     return Padding(
+      key: const ValueKey('normal_bar'),
       padding: const EdgeInsets.fromLTRB(16, 8, 8, 4),
       child: Row(
         children: [
           GestureDetector(
             onTap: () => Navigator.pushNamed(context, '/profile'),
-            child: CircleAvatar(
-              radius: 18,
-              backgroundColor: theme.colorScheme.primary.withOpacity(0.15),
-              backgroundImage: (avatar != null && avatar.isNotEmpty) ? NetworkImage(avatar) : null,
-              child: (avatar == null || avatar.isEmpty) ? Icon(Icons.person, size: 20, color: theme.colorScheme.primary) : null,
-            ),
+            child: LumaAvatar(url: avatar, radius: 20, fallbackIcon: Icons.person, showRing: _hasStatus(_myUid)),
           ),
           const SizedBox(width: 12),
           Expanded(
@@ -406,7 +1060,7 @@ class _MainAppScreenState extends State<MainAppScreen> {
               if (value == 'new_channel') {
                 Navigator.pushNamed(context, '/create_channel');
               } else if (value == 'archive') {
-                Navigator.push(context, MaterialPageRoute(builder: (_) => const ArchivedChatsScreen()));
+                _openArchived();
               } else if (value == 'settings') {
                 setState(() => _bottomIndex = 2);
               } else if (value == 'starred') {
@@ -415,9 +1069,101 @@ class _MainAppScreenState extends State<MainAppScreen> {
             },
             itemBuilder: (context) => [
               const PopupMenuItem(value: 'new_channel', child: Text('New channel', style: TextStyle(fontSize: 15))),
-              const PopupMenuItem(value: 'archive', child: Text('Archived chats', style: TextStyle(fontSize: 15))),
+              PopupMenuItem(value: 'archive', child: Text(archivedCount > 0 ? 'Archived chats ($archivedCount)' : 'Archived chats', style: const TextStyle(fontSize: 15))),
               const PopupMenuItem(value: 'starred', child: Text('Starred messages', style: TextStyle(fontSize: 15))),
               const PopupMenuItem(value: 'settings', child: Text('Settings', style: TextStyle(fontSize: 15))),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Telegram-style selection bar shown after a long press.
+  Widget _buildSelectionBar() {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final primary = theme.colorScheme.primary;
+    final chats = _selectedChatMaps();
+    final count = _selectedChats.length;
+
+    final allPinned = chats.isNotEmpty && chats.every((c) => c['is_pinned'] == true);
+    final allMuted = chats.isNotEmpty && chats.every(_isMutedFor);
+
+    // Block / unblock is only offered when exactly one direct chat is selected.
+    String? blockTarget;
+    var blockTargetBlocked = false;
+    if (chats.length == 1 && (chats.first['type'] ?? 'direct') == 'direct') {
+      final parts = List<String>.from(chats.first['participants'] ?? []);
+      final other = parts.firstWhere((id) => id != _myUid, orElse: () => '');
+      if (other.isNotEmpty) {
+        blockTarget = other;
+        blockTargetBlocked = _myBlockedUsers.contains(other);
+      }
+    }
+
+    Widget action(IconData icon, String tip, VoidCallback onTap, {Color? color}) {
+      return IconButton(
+        tooltip: tip,
+        visualDensity: VisualDensity.compact,
+        icon: Icon(icon, color: color ?? theme.colorScheme.onSurface, size: 23),
+        onPressed: onTap,
+      );
+    }
+
+    return Container(
+      key: const ValueKey('selection_bar'),
+      margin: const EdgeInsets.fromLTRB(10, 8, 10, 4),
+      height: 52,
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF1F2C34) : Colors.white,
+        borderRadius: BorderRadius.circular(26),
+        border: Border.all(color: primary.withOpacity(0.35)),
+        boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.10), blurRadius: 8, offset: const Offset(0, 2))],
+      ),
+      child: Row(
+        children: [
+          IconButton(
+            icon: Icon(Icons.close, color: theme.colorScheme.onSurface),
+            onPressed: _clearSelection,
+          ),
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 150),
+            transitionBuilder: (child, anim) => FadeTransition(
+              opacity: anim,
+              child: SlideTransition(
+                position: Tween<Offset>(begin: const Offset(0, 0.4), end: Offset.zero).animate(anim),
+                child: child,
+              ),
+            ),
+            child: Text(
+              '$count',
+              key: ValueKey(count),
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: primary),
+            ),
+          ),
+          const Spacer(),
+          action(allPinned ? Icons.push_pin_outlined : Icons.push_pin, allPinned ? 'Unpin' : 'Pin', _bulkPin),
+          action(allMuted ? Icons.notifications_active_outlined : Icons.notifications_off_outlined, allMuted ? 'Unmute' : 'Mute', _bulkMute),
+          action(Icons.archive_outlined, 'Archive', _bulkArchive),
+          action(Icons.delete_outline, 'Delete', _bulkDelete, color: Colors.red),
+          PopupMenuButton<String>(
+            color: isDark ? const Color(0xFF1F2C34) : Colors.white,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+            icon: Icon(Icons.more_vert, color: theme.colorScheme.onSurface),
+            onSelected: (v) {
+              if (v == 'folder') _addChatsToFolder(_selectedChats.toList());
+              if (v == 'block' && blockTarget != null) _blockSelected(blockTarget, blockTargetBlocked);
+              if (v == 'all') {
+                final visibleIds = _visibleChats().map((c) => c['id'] as String).toList();
+                setState(() => _selectedChats.addAll(visibleIds));
+              }
+            },
+            itemBuilder: (_) => [
+              const PopupMenuItem(value: 'folder', child: Text('Add to folder')),
+              if (blockTarget != null) PopupMenuItem(value: 'block', child: Text(blockTargetBlocked ? 'Unblock' : 'Block')),
+              const PopupMenuItem(value: 'all', child: Text('Select all')),
             ],
           ),
         ],
@@ -428,7 +1174,8 @@ class _MainAppScreenState extends State<MainAppScreen> {
   Widget _buildFolderPills() {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final chats = context.watch<ChatProvider>().chats;
+    context.watch<ChatProvider>();
+    final allCount = _allChats().where((c) => !_isArchived(c)).length;
 
     return SizedBox(
       height: 44,
@@ -452,13 +1199,12 @@ class _MainAppScreenState extends State<MainAppScreen> {
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                     decoration: BoxDecoration(color: _folderIndex == 0 ? theme.colorScheme.primary : Colors.grey, borderRadius: BorderRadius.circular(10)),
-                    child: Text('${chats.length}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.white)),
+                    child: Text('$allCount', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.white)),
                   ),
                 ],
               ),
             ),
           ),
-          
           ...List.generate(_folders.length, (i) {
             final folder = _folders[i];
             final selected = _folderIndex == i + 1;
@@ -489,7 +1235,6 @@ class _MainAppScreenState extends State<MainAppScreen> {
               ),
             );
           }),
-
           GestureDetector(
             onTap: _showCreateFolderDialog,
             child: Container(
@@ -508,32 +1253,37 @@ class _MainAppScreenState extends State<MainAppScreen> {
     );
   }
 
+  /// Chats shown in the current folder, excluding archived ones.
+  List<Map<String, dynamic>> _visibleFrom(List<Map<String, dynamic>> all) {
+    var visible = all;
+
+    if (_folderIndex > 0 && _folderIndex - 1 < _folders.length) {
+      final folder = _folders[_folderIndex - 1];
+      final allowedIds = List<String>.from(folder['chatIds']);
+      visible = visible.where((c) => allowedIds.contains(c['id'])).toList();
+    }
+    return visible.where((c) => !_isArchived(c)).toList();
+  }
+
+  List<Map<String, dynamic>> _visibleChats() => _visibleFrom(_allChats());
+
   Widget _buildChatsList() {
     final theme = Theme.of(context);
     return Consumer<ChatProvider>(
       builder: (context, chatProvider, _) {
-        if (chatProvider.isLoading) return Center(child: CircularProgressIndicator(color: theme.colorScheme.primary));
-        
-        _saveChatsLocally(chatProvider.chats);
+        final List<Map<String, dynamic>> all = chatProvider.chats.isNotEmpty ? chatProvider.chats : _cachedChats;
 
-        List<Map<String, dynamic>> visible = chatProvider.chats;
-
-        if (_folderIndex > 0) {
-          final folder = _folders[_folderIndex - 1];
-          final allowedIds = List<String>.from(folder['chatIds']);
-          visible = visible.where((c) => allowedIds.contains(c['id'])).toList();
+        // Saved copy: a loaded list replaces it; while loading (or offline) the saved copy is shown.
+        if (chatProvider.chats.isNotEmpty) _scheduleSaveChats(chatProvider.chats);
+        if (chatProvider.isLoading && all.isEmpty) {
+          return Center(child: CircularProgressIndicator(color: theme.colorScheme.primary));
         }
 
-        visible = visible.where((c) {
-          final myUid = _myUid;
-          final partsData = c['participants_data'] as Map<String, dynamic>? ?? {};
-          final myData = partsData[myUid] as Map<String, dynamic>? ?? {};
-          return myData['is_archived'] != true;
-        }).toList();
+        final visible = _visibleFrom(all);
 
         if (visible.isEmpty) return _buildEmptyState();
         return ListView.builder(
-          padding: const EdgeInsets.only(top: 4, bottom: 96),
+          padding: const EdgeInsets.only(top: 4, bottom: 110),
           itemCount: visible.length,
           itemBuilder: (context, i) => _buildChatTile(visible[i]),
         );
@@ -560,7 +1310,24 @@ class _MainAppScreenState extends State<MainAppScreen> {
     );
   }
 
-  Widget _buildChatTile(Map<String, dynamic> chat) {
+  Widget _unreadBadge(int unread, bool muted) {
+    return Container(
+      constraints: const BoxConstraints(minWidth: 22),
+      height: 22,
+      padding: const EdgeInsets.symmetric(horizontal: 7),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: muted ? const Color(0xFF8A8A93) : Theme.of(context).colorScheme.primary,
+        borderRadius: BorderRadius.circular(11),
+      ),
+      child: Text(
+        unread > 999 ? '999+' : '$unread',
+        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.white),
+      ),
+    );
+  }
+
+  Widget _buildChatTile(Map<String, dynamic> chat, {bool archivedView = false}) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
 
@@ -586,52 +1353,89 @@ class _MainAppScreenState extends State<MainAppScreen> {
       final cached = otherUserId.isNotEmpty ? _userCache[otherUserId] : null;
       name = cached?['display_name'] ?? 'Loading...';
       avatar = cached?['avatar_url'];
-      isPremium = cached?['is_premium'] == true; 
+      isPremium = cached?['is_premium'] == true;
     } else {
       name = (chat['name'] ?? chat['title'] ?? 'Unknown') as String;
       avatar = chat['avatar_url'] as String?;
     }
 
-    final lastMessage = chat['last_message'] ?? '';
-    final unread = (chat['unread_count'] as num?)?.toInt() ?? 0;
-    final isPinned = chat['is_pinned'] == true;
-    final participantsData = chat['participants_data'] as Map<String, dynamic>? ?? {};
-    final myData = participantsData[myUid] as Map<String, dynamic>? ?? {};
-    final isArchived = myData['is_archived'] == true;
-    final mutedFor = List<String>.from(chat['muted_for'] ?? []);
-    final isMuted = mutedFor.contains(myUid);
-    final isBlockedByMe = isDirect && otherUserId != null && otherUserId.isNotEmpty && _myBlockedUsers.contains(otherUserId);
+    // Channel unread counts are fetched against this device's read pointer
+    if (isChannel) {
+      final stamp = _lastMs(chat);
+      if (_channelUnreadStamp[chatId] != stamp) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _refreshChannelUnread(chatId, stamp));
+      }
+    }
 
-    final route = isChannel ? '/channel' : '/chat';
-    final routeArgs = isChannel
-        ? {'channelId': chatId, 'channelName': name}
-        : {'chatId': chatId, 'chatName': name, 'chatAvatar': avatar, 'isGroup': isGroup, 'otherUserId': otherUserId};
+    final lastMessage = chat['last_message'] ?? '';
+    final unread = _unreadFor(chat);
+    final isPinned = chat['is_pinned'] == true;
+    final isArchived = _isArchived(chat);
+    final isMuted = _isMutedFor(chat);
+    final isBlockedByMe = isDirect && otherUserId != null && otherUserId.isNotEmpty && _myBlockedUsers.contains(otherUserId);
+    final isSelected = !archivedView && _selectedChats.contains(chatId);
+    final hasStatus = isDirect && otherUserId != null && _hasStatus(otherUserId);
 
     final isSticker = lastMessage.toString().toLowerCase().contains('sticker');
-    final previewText = isBlockedByMe ? 'Blocked' : isSticker ? '🌟 Sticker' : lastMessage;
+    final previewText = isBlockedByMe ? 'Blocked' : isSticker ? '🌟 Sticker' : lastMessage.toString();
 
     final tile = InkWell(
-      onTap: () => Navigator.pushNamed(context, route, arguments: routeArgs),
-      onLongPress: () => _showChatContextMenu(context, chat, chatId, isDirect, isGroup, isChannel, otherUserId, isPinned, isMuted, isBlockedByMe, isArchived, name),
-      child: Container(
+      onTap: () {
+        if (_selectionMode && !archivedView) {
+          _toggleSelect(chatId);
+        } else {
+          _openChat(
+            chatId: chatId,
+            name: name,
+            avatar: avatar,
+            isGroup: isGroup,
+            isChannel: isChannel,
+            otherUserId: otherUserId,
+          );
+        }
+      },
+      onLongPress: archivedView
+          ? null
+          : () {
+              HapticFeedback.mediumImpact();
+              _toggleSelect(chatId);
+            },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 150),
+        color: isSelected ? theme.colorScheme.primary.withOpacity(isDark ? 0.22 : 0.12) : Colors.transparent,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         child: Row(
           children: [
             Stack(
               children: [
-                CircleAvatar(
-                  radius: 27,
-                  backgroundColor: theme.colorScheme.primary.withOpacity(0.15),
-                  backgroundImage: (avatar != null && avatar.isNotEmpty) ? NetworkImage(avatar) : null,
-                  child: (avatar == null || avatar.isEmpty) ? Icon(isChannel ? Icons.campaign : isGroup ? Icons.group : isBot ? Icons.smart_toy : Icons.person, color: theme.colorScheme.primary, size: 24) : null,
+                GestureDetector(
+                  // tapping a picture with a status ring opens the Status tab
+                  onTap: hasStatus && !_selectionMode && !archivedView
+                      ? () {
+                          HapticFeedback.selectionClick();
+                          setState(() => _bottomIndex = 1);
+                        }
+                      : null,
+                  child: LumaAvatar(
+                    url: avatar,
+                    radius: 28,
+                    showRing: hasStatus,
+                    fallbackIcon: isChannel ? Icons.campaign : isGroup ? Icons.group : isBot ? Icons.smart_toy : Icons.person,
+                  ),
                 ),
-                if (isChannel)
+                if (isSelected)
                   Positioned(
-                    right: 0, bottom: 0,
+                    right: -1,
+                    bottom: -1,
                     child: Container(
-                      width: 18, height: 18,
-                      decoration: BoxDecoration(color: theme.colorScheme.primary, shape: BoxShape.circle, border: Border.all(color: isDark ? const Color(0xFF000000) : Colors.white, width: 2)),
-                      child: const Icon(Icons.check, size: 10, color: Colors.white),
+                      width: 22,
+                      height: 22,
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.primary,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: isDark ? const Color(0xFF000000) : Colors.white, width: 2),
+                      ),
+                      child: const Icon(Icons.check, size: 13, color: Colors.white),
                     ),
                   ),
               ],
@@ -643,7 +1447,7 @@ class _MainAppScreenState extends State<MainAppScreen> {
                 children: [
                   Row(
                     children: [
-                      Flexible(child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: theme.colorScheme.onSurface))),
+                      Flexible(child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 16, fontWeight: unread > 0 ? FontWeight.w700 : FontWeight.w500, color: theme.colorScheme.onSurface))),
                       if (isPremium) ...[
                         const SizedBox(width: 4),
                         const Icon(Icons.stars, size: 16, color: Color(0xFFD4A73A)),
@@ -653,21 +1457,18 @@ class _MainAppScreenState extends State<MainAppScreen> {
                     ],
                   ),
                   const SizedBox(height: 2),
-                  Text(previewText, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, color: unread > 0 ? theme.colorScheme.onSurface.withOpacity(0.75) : theme.colorScheme.onSurface.withOpacity(0.55))),
+                  Text(previewText, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, color: unread > 0 ? theme.colorScheme.onSurface.withOpacity(0.8) : theme.colorScheme.onSurface.withOpacity(0.55))),
                 ],
               ),
             ),
+            const SizedBox(width: 8),
             Column(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                Text(_formatChatTime(chat['last_message_at']), style: TextStyle(fontSize: 12, color: unread > 0 ? theme.colorScheme.primary : theme.colorScheme.onSurface.withOpacity(0.4))),
+                Text(_formatChatTime(chat['last_message_at']), style: TextStyle(fontSize: 12, color: unread > 0 && !isMuted ? theme.colorScheme.primary : theme.colorScheme.onSurface.withOpacity(0.4))),
                 if (unread > 0) ...[
                   const SizedBox(height: 4),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(color: theme.colorScheme.primary, borderRadius: BorderRadius.circular(11)),
-                    child: Text('$unread', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.white)),
-                  ),
+                  _unreadBadge(unread, isMuted),
                 ],
               ],
             ),
@@ -677,151 +1478,39 @@ class _MainAppScreenState extends State<MainAppScreen> {
     );
 
     return Slidable(
-      key: ValueKey(chatId),
+      key: ValueKey('${archivedView ? 'a_' : ''}$chatId'),
+      enabled: !_selectionMode,
       endActionPane: ActionPane(
         motion: const DrawerMotion(),
-        extentRatio: 0.5,
-        children: [
-          SlidableAction(
-            onPressed: (_) => _addChatToFolder(chatId),
-            backgroundColor: const Color(0xFF4FAE4F),
-            foregroundColor: Colors.white,
-            icon: Icons.folder,
-            label: 'Folder',
-          ),
-          SlidableAction(
-            onPressed: (_) => _toggleArchive(chatId, isArchived),
-            backgroundColor: theme.colorScheme.primary,
-            foregroundColor: Colors.white,
-            icon: Icons.archive_outlined,
-            label: 'Archive',
-          ),
-        ],
+        extentRatio: archivedView ? 0.3 : 0.5,
+        children: archivedView
+            ? [
+                SlidableAction(
+                  onPressed: (_) => _setArchived([chatId], false),
+                  backgroundColor: theme.colorScheme.primary,
+                  foregroundColor: Colors.white,
+                  icon: Icons.unarchive_outlined,
+                  label: 'Unarchive',
+                ),
+              ]
+            : [
+                SlidableAction(
+                  onPressed: (_) => _addChatToFolder(chatId),
+                  backgroundColor: const Color(0xFF4FAE4F),
+                  foregroundColor: Colors.white,
+                  icon: Icons.folder,
+                  label: 'Folder',
+                ),
+                SlidableAction(
+                  onPressed: (_) => _setArchived([chatId], !isArchived),
+                  backgroundColor: theme.colorScheme.primary,
+                  foregroundColor: Colors.white,
+                  icon: Icons.archive_outlined,
+                  label: 'Archive',
+                ),
+              ],
       ),
       child: tile,
     );
   }
-
-  // ═══════════════════════════════════════════════════════════════════════
-  // CHAT OPTIONS (LONG PRESS) - RESTORED
-  // ═══════════════════════════════════════════════════════════════════════
-  Future<void> _showChatContextMenu(
-    BuildContext context,
-    Map<String, dynamic> chat,
-    String chatId,
-    bool isDirect,
-    bool isGroup,
-    bool isChannel,
-    String? otherUserId,
-    bool isPinned,
-    bool isMuted,
-    bool isBlockedByMe,
-    bool isArchived,
-    String name,
-  ) async {
-    final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
-    
-    final selected = await showModalBottomSheet<String>(
-      context: context,
-      backgroundColor: isDark ? const Color(0xFF1F2C34) : Colors.white,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: Icon(isPinned ? Icons.push_pin_outlined : Icons.push_pin),
-              title: Text(isPinned ? 'Unpin' : 'Pin'),
-              onTap: () => Navigator.pop(ctx, 'pin'),
-            ),
-            ListTile(
-              leading: Icon(isMuted ? Icons.notifications_active_outlined : Icons.notifications_off_outlined),
-              title: Text(isMuted ? 'Unmute' : 'Mute'),
-              onTap: () => Navigator.pop(ctx, 'mute'),
-            ),
-            if (isDirect)
-              ListTile(
-                leading: Icon(isBlockedByMe ? Icons.block_flipped : Icons.block),
-                title: Text(isBlockedByMe ? 'Unblock' : 'Block'),
-                onTap: () => Navigator.pop(ctx, 'block'),
-              ),
-            ListTile(
-              leading: Icon(isArchived ? Icons.unarchive_outlined : Icons.archive_outlined),
-              title: Text(isArchived ? 'Unarchive' : 'Archive'),
-              onTap: () => Navigator.pop(ctx, 'archive'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.folder_outlined),
-              title: const Text('Add to Folder'),
-              onTap: () => Navigator.pop(ctx, 'folder'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.delete_outline, color: Colors.red),
-              title: const Text('Delete Chat', style: TextStyle(color: Colors.red)),
-              onTap: () => Navigator.pop(ctx, 'delete'),
-            ),
-          ],
-        ),
-      ),
-    );
-
-    if (selected == null) return;
-    final provider = context.read<ChatProvider>();
-
-    switch (selected) {
-      case 'pin':
-        await provider.togglePinChat(chatId);
-        break;
-      case 'mute':
-        await _toggleMute(chatId, !isMuted);
-        break;
-      case 'block':
-        if (otherUserId != null && otherUserId.isNotEmpty) {
-          if (isBlockedByMe) {
-            await provider.unblockUser(otherUserId);
-          } else {
-            await provider.blockUser(otherUserId);
-          }
-        }
-        break;
-      case 'archive':
-        await _toggleArchive(chatId, isArchived);
-        break;
-      case 'folder':
-        _addChatToFolder(chatId);
-        break;
-      case 'delete':
-        await provider.deleteChat(chatId);
-        break;
-    }
-  }
-
-  Future<void> _toggleMute(String chatId, bool mute) async {
-    final myUid = _myUid;
-    try {
-      await FirebaseFirestore.instance.collection('chats').doc(chatId).update({
-        'muted_for': mute ? FieldValue.arrayUnion([myUid]) : FieldValue.arrayRemove([myUid]),
-      });
-      if (mounted) context.read<ChatProvider>().loadChats();
-    } catch (_) {}
-  }
-
-  Future<void> _toggleArchive(String chatId, bool currentlyArchived) async {
-    try {
-      final provider = context.read<ChatProvider>();
-      if (currentlyArchived) {
-        await provider.unarchiveChat(chatId);
-      } else {
-        await provider.archiveChat(chatId);
-      }
-    } catch (_) {}
-  }
-}
-
-class _NavItem {
-  final IconData icon;
-  final IconData active;
-  final String label;
-  const _NavItem({required this.icon, required this.active, required this.label});
 }
