@@ -846,7 +846,7 @@ class _MainAppScreenState extends State<MainAppScreen> {
       child: Padding(
         padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
         child: Container(
-          height: MediaQuery.sizeOf(context).height < 480 ? 58 : 70,
+          height: 70,
           decoration: BoxDecoration(
             color: isDark ? const Color(0xFF15151A) : Colors.white,
             borderRadius: BorderRadius.circular(35),
@@ -871,7 +871,6 @@ class _MainAppScreenState extends State<MainAppScreen> {
   Widget _navItem({required int index, required IconData icon, required String label, int badge = 0, bool dot = false}) {
     final theme = Theme.of(context);
     final selected = index == _bottomIndex;
-    final compact = MediaQuery.sizeOf(context).height < 480; // short window: icons only
     final primary = theme.colorScheme.primary;
     final idle = theme.colorScheme.onSurface.withOpacity(0.5);
 
@@ -894,8 +893,8 @@ class _MainAppScreenState extends State<MainAppScreen> {
                 AnimatedContainer(
                   duration: const Duration(milliseconds: 260),
                   curve: Curves.easeOutBack,
-                  width: selected ? (compact ? 40 : 44) : (compact ? 34 : 36),
-                  height: selected ? (compact ? 40 : 44) : (compact ? 34 : 36),
+                  width: selected ? 44 : 36,
+                  height: selected ? 44 : 36,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     gradient: selected
@@ -938,7 +937,6 @@ class _MainAppScreenState extends State<MainAppScreen> {
                   ),
               ],
             ),
-            if (!compact)
             AnimatedDefaultTextStyle(
               duration: const Duration(milliseconds: 200),
               style: TextStyle(fontSize: 10.5, fontWeight: selected ? FontWeight.w800 : FontWeight.w500, color: selected ? primary : idle),
@@ -953,7 +951,6 @@ class _MainAppScreenState extends State<MainAppScreen> {
   Widget _profileNavItem(String? avatar) {
     final theme = Theme.of(context);
     final idle = theme.colorScheme.onSurface.withOpacity(0.5);
-    final compact = MediaQuery.sizeOf(context).height < 480;
     return Expanded(
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
@@ -970,7 +967,6 @@ class _MainAppScreenState extends State<MainAppScreen> {
               alignment: Alignment.center,
               child: LumaAvatar(url: avatar, radius: 17, fallbackIcon: Icons.person, showRing: _hasStatus(_myUid)),
             ),
-            if (!compact)
             Padding(
               padding: const EdgeInsets.only(top: 2),
               child: Text('Profile', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w500, color: idle)),
